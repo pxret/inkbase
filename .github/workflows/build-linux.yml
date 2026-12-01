@@ -1,0 +1,121 @@
+name: Build Linux
+
+# 触发方式：
+#   1. 推到 main/master 分支时自动编译
+#   2. 打 tag（如 v0.1.0）时编译并自动发布 Release
+#   3. 在网页 Actions 页面点 "Run workflow" 手动触发
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: ${{ matrix.artifact }}
+    runs-on: ubuntu-22.04
+    # 用 Debian 11 (bullseye) 作为编译环境：glibc 2.31，与银河麒麟 V10 一致。
+    # 若用 ubuntu-22.04 直接编，产物会要求 GLIBC_2.35，在麒麟上会报
+    # "GLIBC_2.34 not found" 而无法启动。
+    container: debian:bullseye
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            artifact: inkbase-linux-arm64
+            cross: true
+          - target: x86_64-unknown-linux-gnu
+            artifact: inkbase-linux-x64
+            cross: false
+    steps:
+      - name: 安装基础工具
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git pkg-config build-essential file
+
+      - uses: actions/checkout@v4
+
+      - name: 安装目标架构的编译工具与图形库
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            dpkg --add-architecture arm64
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              gcc-aarch64-linux-gnu \
+              libwayland-dev:arm64 \
+              libxkbcommon-dev:arm64 \
+              libx11-dev:arm64 \
+              libxcursor-dev:arm64 \
+              libxrandr-dev:arm64 \
+              libxi-dev:arm64
+          else
+            apt-get install -y --no-install-recommends \
+              libwayland-dev libxkbcommon-dev \
+              libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+          fi
+
+      - name: 缓存 Cargo 依赖
+        uses: actions/cache@v4
+        with:
+          path: |
+            /root/.cargo/registry
+            /root/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-
+
+      - name: 安装 Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          . "$HOME/.cargo/env"
+          rustup target add ${{ matrix.target }}
+          rustc --version
+
+      - name: 编译
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+        run: |
+          . "$HOME/.cargo/env"
+          cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: 打包
+        run: |
+          . "$HOME/.cargo/env"
+          mkdir -p out
+          cp "target/${{ matrix.target }}/release/inkbase" "out/inkbase"
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            aarch64-linux-gnu-strip out/inkbase
+            OBJDUMP=aarch64-linux-gnu-objdump
+          else
+            strip out/inkbase
+            OBJDUMP=objdump
+          fi
+          chmod +x out/inkbase
+          # 记录产物依赖的最高 glibc 版本，便于排查"为什么在旧系统跑不起来"
+          $OBJDUMP -T out/inkbase 2>/dev/null \
+            | grep -o 'GLIBC_[0-9.]*' | sort -u -V | tail -3 > out/glibc-required.txt || true
+          echo "--- 产物信息 ---"
+          file out/inkbase
+          ls -lh out/inkbase
+          cat out/glibc-required.txt
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: out/
+          if-no-files-found: error
+
+      - name: 发布 Release（仅打 tag 时）
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/inkbase
+          fail_on_unmatched_files: true

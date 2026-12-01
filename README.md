@@ -1,0 +1,258 @@
+# InkBase — 本地树形知识库（MyBase 风格）
+
+纯 Rust 编写的**原生桌面**知识管理软件，参考 [MyBase](https://www.wjjsoft.com/mybase_desktop_cn.html) 的信息组织方式：
+左侧无限层级目录树，右侧编辑区，全部内容存在**一个文件**里，拷走即备份。
+
+目标平台：**Linux ARM64（银河麒麟 V10 / 统信 UOS / 飞腾 / 鲲鹏）**，同时兼容 x86_64 Linux。
+不依赖浏览器内核、不依赖 GTK/WebKit，单个可执行文件即可运行。
+
+![界面预览](docs/screenshot-light.png)
+
+---
+
+## 一、已实现的功能
+
+| 能力 | 说明 |
+| --- | --- |
+| 目录树 | 无限层级文件夹 / 笔记，右键菜单新建、重命名、标星、上移下移、降级、提升 |
+| 编辑器 | Markdown 源码编辑 + 实时预览，编辑 / 分栏 / 预览三种布局 |
+| 排版渲染 | 标题、粗体、斜体、行内代码、删除线、高亮、引用、有序/无序列表、代码块、表格、分割线 |
+| 全文搜索 | 标题 + 正文实时检索，结果带上下文片段，点击直达 |
+| 附件 | 任意文件拖进窗口或按钮添加，内嵌进库文件，可打开 / 另存 / 插入正文链接 / 移除 |
+| 回收站 | 删除先进回收站，可恢复或彻底删除（防误删） |
+| 自动保存 | 停止输入 0.6 秒自动落盘，切换笔记、退出前强制保存 |
+| 导入导出 | 导入单个 Markdown；整库导出为 Markdown 目录（保留树结构 + `_attachments`） |
+| 单文件存储 | `.inkbase` 一个文件包含全部笔记与附件，事务写入，断电不易损坏 |
+| 界面 | 深浅色切换、整体缩放（A-/A+）、中文字体自动探测（Noto CJK / 文泉驿 / 麒麟自带字体） |
+| 内置自检 | `--selftest` 一条命令验证存储、搜索、附件、导出、回收站是否正常 |
+
+### 与 MyBase 的差距（当前版本未做）
+
+- 富文本所见即所得（现在是 Markdown 源 + 预览，不是 Word 式直接排版）
+- 表格可视化编辑、图片内嵌显示（图片现在作为附件存放，正文只显示链接）
+- 加密库、标签体系、时间线/日历视图、多库同时打开、导入 MyBase 的 `.nyf` 库
+
+这些都能在这个骨架上继续加，数据层已经预留了扩展位。
+
+---
+
+## 二、在银河麒麟 ARM 上编译（推荐）
+
+把整个 `inkbase/` 目录拷到麒麟机器上，然后：
+
+```bash
+cd inkbase
+bash build-kylin.sh
+```
+
+脚本会自动装依赖（`build-essential`、X11/Wayland/GL 头文件、中文字体）、
+没有 Rust 就装 Rust（走中科大镜像）、然后 `cargo build --release`。
+
+编译完成后直接运行：
+
+```bash
+./target/release/inkbase
+```
+
+### 手动编译（如果想自己控制）
+
+```bash
+# 麒麟 V10 基于 Debian/Ubuntu，用 apt
+sudo apt install -y build-essential pkg-config curl \
+    libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+    libxkbcommon-dev libwayland-dev libgl1-mesa-dev fonts-noto-cjk
+
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+source $HOME/.cargo/env
+cargo build --release
+```
+
+> 首次编译需要下载约 250 个 crate，3~10 分钟。若网络慢，先配置 crates 镜像（见 `build-kylin.sh` 里的注释）。
+
+### 安装到开始菜单
+
+```bash
+bash packaging/install.sh     # 拷到 /opt/inkbase 并注册 .desktop
+```
+
+---
+
+## 三、用 GitHub Actions 云端编出 ARM64 版（不用装任何环境）
+
+仓库里已带好 `.github/workflows/build-linux.yml`，推到 GitHub 后自动编出两个产物：
+
+| 产物 | 适用机器 |
+| --- | --- |
+| `inkbase-linux-arm64` | 银河麒麟 V10 / 飞腾 / 鲲鹏（ARM64） |
+| `inkbase-linux-x64` | 普通 x86_64 Linux |
+
+**为什么用 Debian 11 容器编译**：麒麟 V10 的 glibc 是 2.31。若在 ubuntu-22.04 上直接编，
+产物会要求 glibc 2.35，拷到麒麟上会报 `GLIBC_2.34 not found` 起不来。
+工作流固定用 `debian:bullseye`（glibc 2.31），并把产物实际依赖的最高 glibc 版本写进
+`glibc-required.txt` 一起打包，方便以后排查兼容性。
+
+### 操作步骤
+
+1. 在 GitHub 建一个**空仓库**（不要勾 README / .gitignore），名字随意，例如 `inkbase`。
+2. 在 `inkbase/` 目录执行：
+
+```bash
+git init -b main
+git add .
+git commit -m "InkBase: 原生 Rust 树形知识库"
+git remote add origin https://github.com/<你的用户名>/inkbase.git
+git push -u origin main
+```
+
+3. 打开仓库页面 → **Actions** 标签 → 左侧 `Build Linux` → 等 5~10 分钟跑完变绿。
+4. 点进这次运行 → 页面最下方 **Artifacts** → 下载 `inkbase-linux-arm64.zip`。
+5. 拷到麒麟机器上：
+
+```bash
+unzip inkbase-linux-arm64.zip
+chmod +x inkbase
+./inkbase --demo
+```
+
+### 打 tag 自动发 Release
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+之后在仓库的 **Releases** 页面就能直接看到可下载的 `inkbase` 二进制。
+
+> 如果 Actions 报错，把失败的日志（红色那一步）发我，我按报错改工作流。
+> 最常见的是某个图形库缺 arm64 版本，往 `.github/workflows/build-linux.yml`
+> 的 `apt-get install` 里加对应 `:arm64` 包即可。
+
+---
+
+## 四、在 x86 电脑上交叉编译 ARM 版
+
+如果你手上只有 x86 的 Linux（或 CI），可以一次编出 ARM64 二进制再拷到麒麟：
+
+```bash
+bash cross-build-arm64.sh
+# 产物：target/aarch64-unknown-linux-gnu/release/inkbase
+```
+
+拷到麒麟上 `chmod +x inkbase && ./inkbase` 即可。目标机只需要有 OpenGL 和 X11/Wayland。
+
+---
+
+### 在 Windows 上试用（可选，只是为了先看效果）
+
+`dist/inkbase-windows-x64.exe` 是**同一份代码**编出来的 Windows 单文件版，静态链接（不依赖 libgcc/运行库），
+双击即可，或命令行 `inkbase-windows-x64.exe --demo` 打开演示库。它证明了这是原生桌面程序，不是网页套壳；
+正式使用还是建议在麒麟机器上编译。
+
+自己重编（需要 Rust + MinGW-w64）：
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-gnu
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
+cargo +stable-x86_64-pc-windows-gnu build --release
+```
+
+---
+
+## 五、使用说明
+
+### 两个命令行参数
+
+```bash
+./inkbase --demo       # 直接创建并打开一个演示库，第一次试用推荐
+./inkbase --selftest   # 不启动界面，跑一遍数据层自检并打印结果
+```
+
+`--selftest` 会依次验证：建节点、写正文、全文搜索、附件读写、整库导出、回收站恢复/彻底删除、重新打开后数据一致。
+
+### 第一次启动
+
+1. 菜单 `文件 → 新建知识库…`，选一个目录，输入文件名（如 `我的知识库.inkbase`）
+2. `Ctrl+N` 新建笔记，`Ctrl+Shift+N` 新建文件夹
+3. 右键任意节点可以建子项、改名、移动
+4. 直接把文件拖进窗口 = 给当前笔记加附件
+
+### 快捷键
+
+| 快捷键 | 功能 |
+| --- | --- |
+| `Ctrl + N` | 新建笔记 |
+| `Ctrl + Shift + N` | 新建文件夹 |
+| `Ctrl + S` | 立即保存 |
+| `Ctrl + F` | 搜索 |
+| `F2` | 重命名当前项 |
+| `Ctrl + B` / `Ctrl + I` | 加粗 / 斜体选中文字 |
+| `Ctrl + 1 / 2 / 3` | 编辑 / 分栏 / 预览 |
+
+### 数据与备份
+
+- 所有内容在 `.inkbase` 单文件里（redb 嵌入式数据库，事务写入）
+- 备份 = 复制这个文件；迁移 = 拷到新机器打开
+- 最近打开的库记录在 `~/.config/inkbase/config.json`
+- 额外保险：`文件 → 整库导出为 Markdown…` 生成纯文本副本，任何编辑器都能读
+
+---
+
+## 六、技术选型
+
+| 部分 | 选择 | 原因 |
+| --- | --- | --- |
+| GUI | `egui` / `eframe`（OpenGL 即时模式） | 纯 Rust、无 GTK/WebKit 依赖，交叉编译干净，ARM 上只要 OpenGL 2.1 |
+| 存储 | `redb`（纯 Rust 嵌入式 KV） | 单文件、ACID 事务、无 C 依赖，交叉编译不需要 libsqlite |
+| 文本 | 自写轻量 Markdown 渲染 | 不引第三方解析器，排版直接落到 egui，中文字距可控 |
+| 字体 | 运行时探测系统 CJK 字体 | 麒麟自带 Noto CJK / 文泉驿，无需打包几十 MB 字体 |
+
+代码结构：
+
+```
+src/main.rs     入口、窗口参数
+src/app.rs      界面与交互（目录树、编辑区、搜索、附件、回收站）
+src/store.rs    数据层（节点树、附件、导入导出、全文检索）
+src/md.rs       Markdown → egui 排版
+src/picker.rs   内置文件选择器（不依赖 portal/GTK）
+```
+
+约 3400 行，无 unsafe。
+
+### 交付前的验证情况
+
+- `cargo build --release` 通过，0 warning（发布版二进制 3.8 MB）
+- 实际启动运行并截图确认：目录树、Markdown 排版、深浅色主题、中文字体均正常
+- `--selftest` 全链路通过：节点树 / 正文 / 搜索 / 附件 / 导出 / 回收站 / 持久化
+- `dist/inkbase-windows-x64.exe` 在最小 PATH 环境下也能直接跑通自检（验证了单文件、无额外依赖）
+- 注意：**ARM 版二进制需要在麒麟机器上本机编译**（`bash build-kylin.sh`）。
+  交叉编译 ARM 版需要一台 x86 Linux 机器（`cross-build-arm64.sh`），当前交付环境是 Windows，无法产出可直接运行的 ARM 可执行文件。
+
+---
+
+## 七、排错
+
+**启动报 `failed to initialize any backend` / 白屏**
+麒麟的显卡驱动可能没提供 GL 3.2。先试软件渲染：
+
+```bash
+LIBGL_ALWAYS_SOFTWARE=1 ./inkbase
+```
+
+**中文显示成方块**
+装字体后重启程序：
+
+```bash
+sudo apt install fonts-noto-cjk   # 或 fonts-wqy-microhei
+```
+
+**Wayland 下窗口异常**
+强制走 X11：
+
+```bash
+WAYLAND_DISPLAY= ./inkbase
+```
+
+**提示缺少 `libxkbcommon.so.0` 等**
+```bash
+sudo apt install libxkbcommon0 libxkbcommon-x11-0 libgl1 libegl1
+```

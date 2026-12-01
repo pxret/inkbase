@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=InkBase
+Name[zh_CN]=InkBase 知识库
+Comment=Local-first tree knowledge base
+Comment[zh_CN]=本地树形知识库，单文件存储
+Exec=/opt/inkbase/inkbase %f
+Icon=/opt/inkbase/inkbase.png
+Terminal=false
+Categories=Office;Utility;
+MimeType=application/x-inkbase;
+StartupWMClass=inkbase
