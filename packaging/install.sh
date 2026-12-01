@@ -18,9 +18,20 @@ echo "==> 安装到 /opt/inkbase"
 $SUDO mkdir -p /opt/inkbase
 $SUDO cp "$BIN" /opt/inkbase/inkbase
 $SUDO chmod 755 /opt/inkbase/inkbase
-if [ -f "$ROOT/packaging/inkbase.png" ]; then
+if [ -f "$ROOT/assets/icon.png" ]; then
+    $SUDO cp "$ROOT/assets/icon.png" /opt/inkbase/inkbase.png
+elif [ -f "$ROOT/packaging/inkbase.png" ]; then
     $SUDO cp "$ROOT/packaging/inkbase.png" /opt/inkbase/inkbase.png
 fi
+
+echo "==> 安装图标到标准目录"
+for size in 16 32 48 64 128 256; do
+    SRC="$ROOT/assets/icon-${size}.png"
+    if [ -f "$SRC" ]; then
+        $SUDO mkdir -p "/usr/share/icons/hicolor/${size}x${size}/apps"
+        $SUDO cp "$SRC" "/usr/share/icons/hicolor/${size}x${size}/apps/inkbase.png"
+    fi
+done
 
 echo "==> 注册桌面菜单"
 $SUDO cp "$HERE/inkbase.desktop" /usr/share/applications/inkbase.desktop

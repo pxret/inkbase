@@ -28,6 +28,12 @@ chrono = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 quick-xml = "0.36"
 
+# 加密库：Argon2id 派生密钥 + XChaCha20-Poly1305 认证加密。
+# 全部为 RustCrypto 纯 Rust 实现，不引入 C 依赖，ARM64 交叉编译安全。
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+getrandom = "0.2"
+
 # 发布体积与启动速度优化
 [profile.release]
 opt-level = "z"

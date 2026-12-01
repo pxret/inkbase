@@ -24,14 +24,17 @@
 | 导入 Word | 直接导入 `.docx`：标题层级、粗体/斜体/删除线、有序/无序列表、表格、图片全部转成 Markdown，图片自动存为该笔记的附件（也可以把 .docx 直接拖进窗口） |
 | 导入导出 | 导入单个 Markdown；整库导出为 Markdown 目录（保留树结构 + `_attachments`） |
 | 单文件存储 | `.inkbase` 一个文件包含全部笔记与附件，事务写入，断电不易损坏 |
+| 库维护 / 压缩整理 | 查看库统计；一键清空回收站、清理无主附件，并真空压缩数据库文件把空间还给系统 |
+| 加密库 | 可选密码保护：标题、正文、附件全部认证加密；改密码只换包裹密钥，瞬间完成；打开时弹窗解锁 |
 | 界面 | 深浅色切换、整体缩放（A-/A+）、中文字体自动探测（Noto CJK / 文泉驿 / 麒麟自带字体） |
-| 内置自检 | `--selftest` 一条命令验证存储、搜索、附件、导出、回收站是否正常 |
+| 应用图标 | L 与 K 组合：L 的竖线与 K 的主干重合，K 的分叉化作知识树；Windows 内嵌 exe 图标，Linux 安装脚本注册到开始菜单 |
+| 内置自检 | `--selftest` 一条命令验证存储、搜索、附件、导出、回收站、压缩整理、加密全链路 |
 
 ### 与 MyBase 的差距（当前版本未做）
 
 - 富文本所见即所得（现在是 Markdown 源 + 预览，不是 Word 式直接排版）
 - 表格可视化编辑、图片内嵌显示（图片现在作为附件存放，正文只显示链接）
-- 加密库、标签体系、时间线/日历视图、多库同时打开、导入 MyBase 的 `.nyf` 库
+- 标签体系、时间线/日历视图、多库同时打开、导入 MyBase 的 `.nyf` 库
 
 这些都能在这个骨架上继续加，数据层已经预留了扩展位。
 
@@ -80,10 +83,10 @@ bash packaging/install.sh     # 拷到 /opt/inkbase 并注册 .desktop
 
 ## 三、用 GitHub Actions 云端编出 ARM64 版（不用装任何环境）
 
-**已经编好了，直接下**：<https://github.com/pxret/inkbase/releases/tag/v0.1.0>
+**已经编好了，直接下**：<https://github.com/pxret/inkbase/releases/tag/v0.2.0>
 
 ```bash
-wget https://github.com/pxret/inkbase/releases/download/v0.1.0/inkbase-linux-arm64
+wget https://github.com/pxret/inkbase/releases/download/v0.2.0/inkbase-linux-arm64
 chmod +x inkbase-linux-arm64 && ./inkbase-linux-arm64 --demo
 ```
 
@@ -175,7 +178,7 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 ./inkbase --selftest   # 不启动界面，跑一遍数据层自检并打印结果
 ```
 
-`--selftest` 会依次验证：建节点、写正文、全文搜索、附件读写、整库导出、回收站恢复/彻底删除、重新打开后数据一致。
+`--selftest` 会依次验证：建节点、写正文、全文搜索、附件读写、整库导出、回收站恢复/彻底删除、重新打开后数据一致、压缩整理、加密/改密/解密，并确认加密后库文件里搜不到明文。
 
 ### 导入 Word 文档
 
@@ -209,12 +212,35 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 | `Ctrl + B` / `Ctrl + I` | 加粗 / 斜体选中文字 |
 | `Ctrl + 1 / 2 / 3` | 编辑 / 分栏 / 预览 |
 
+### 压缩整理
+
+菜单 `文件 → 库维护 / 压缩整理…`：
+
+- 上方显示笔记数、文件夹数、回收站条数、附件数量与体积、库文件大小、是否已加密
+- 勾选「清空回收站」可彻底删除回收站内容；勾选「清理无主附件」可删除不再被任何笔记引用的附件
+- 点「立即整理」会真空压缩数据库，把删除后残留的空间真正还给文件系统，并显示整理前后大小
+
+日常编辑不用频繁整理；发现库文件比内容大很多、或刚批量删除过内容时做一次即可。
+整理过程由数据库事务保护，失败不会损坏库。
+
+### 加密库
+
+菜单 `文件 → 设置密码…` 给当前库加密码。开启后标题、正文、附件元数据和附件内容都以密文写入。
+
+- 算法：Argon2id（32 MB / 3 轮）从密码派生 KEK，XChaCha20-Poly1305 认证加密；数据密钥 DEK 随机生成，用 KEK 包裹后存在库里
+- **改密码**：`文件 → 修改密码…`，只重新包裹 DEK，正文和附件一个字节都不用重写，瞬间完成
+- **取消加密**：`文件 → 取消加密…`，需验证当前密码；这一步会把全部数据重写成明文
+- 打开加密库时会弹解锁框；密码错误会明确报错，不会把库损坏
+- 首次加密 / 取消加密需要重写整库，之后自动做一次真空压缩，把 redb 旧页里残留的明文一并抹掉
+- 忘记密码无法找回（没有后门），请务必单独记好
+
 ### 数据与备份
 
 - 所有内容在 `.inkbase` 单文件里（redb 嵌入式数据库，事务写入）
-- 备份 = 复制这个文件；迁移 = 拷到新机器打开
+- 备份 = 复制这个文件；迁移 = 拷到新机器打开；加密库拷走后仍需密码才能打开
 - 最近打开的库记录在 `~/.config/inkbase/config.json`
 - 额外保险：`文件 → 整库导出为 Markdown…` 生成纯文本副本，任何编辑器都能读
+  （**注意：导出的 Markdown 是明文的**，加密库导出时请妥善保管）
 
 ---
 
@@ -225,6 +251,7 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 | GUI | `egui` / `eframe`（OpenGL 即时模式） | 纯 Rust、无 GTK/WebKit 依赖，交叉编译干净，ARM 上只要 OpenGL 2.1 |
 | 存储 | `redb`（纯 Rust 嵌入式 KV） | 单文件、ACID 事务、无 C 依赖，交叉编译不需要 libsqlite |
 | 文本 | 自写轻量 Markdown 渲染 | 不引第三方解析器，排版直接落到 egui，中文字距可控 |
+| 加密 | `argon2` + `chacha20poly1305`（RustCrypto） | 纯 Rust 无 C 依赖，ARM64 交叉编译干净；两级密钥使改密码为 O(1) |
 | 字体 | 运行时探测系统 CJK 字体 | 麒麟自带 Noto CJK / 文泉驿，无需打包几十 MB 字体 |
 
 代码结构：
@@ -232,21 +259,24 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 ```
 src/main.rs     入口、窗口参数
 src/app.rs      界面与交互（目录树、编辑区、搜索、附件、回收站）
-src/store.rs    数据层（节点树、附件、导入导出、全文检索）
+src/store.rs    数据层（节点树、附件、导入导出、全文检索、压缩整理、加密）
+src/crypto.rs   加密层（Argon2id 派生、XChaCha20-Poly1305、两级密钥）
 src/md.rs       Markdown → egui 排版
 src/picker.rs   内置文件选择器（不依赖 portal/GTK）
+src/docx.rs     Word (.docx) → Markdown 转换
 ```
 
-约 3400 行，无 unsafe。
+约 4400 行，无 unsafe。
 
 ### 交付前的验证情况
 
-- `cargo build --release` 通过，0 warning（发布版二进制 3.8 MB）
+- `cargo build --release` 通过，0 warning
 - 实际启动运行并截图确认：目录树、Markdown 排版、深浅色主题、中文字体均正常
-- `--selftest` 全链路通过：节点树 / 正文 / 搜索 / 附件 / 导出 / 回收站 / 持久化
-- `dist/inkbase-windows-x64.exe` 在最小 PATH 环境下也能直接跑通自检（验证了单文件、无额外依赖）
-- 注意：**ARM 版二进制需要在麒麟机器上本机编译**（`bash build-kylin.sh`）。
-  交叉编译 ARM 版需要一台 x86 Linux 机器（`cross-build-arm64.sh`），当前交付环境是 Windows，无法产出可直接运行的 ARM 可执行文件。
+- `--selftest` 全链路通过：节点树 / 正文 / 搜索 / 附件 / 导出 / 回收站 / 压缩整理 / 加密·改密·解密
+- 自检会检查加密后的库文件里搜不到明文正文（redb 旧页已通过真空压缩抹除）
+- `dist/inkbase-windows-x64.exe` 为 MinGW 静态链接单文件，无额外 DLL 依赖
+- ARM64 版由 GitHub Actions 在 Debian bullseye 容器中交叉编译产出，glibc 要求 ≤ 2.30，
+  可直接运行于银河麒麟 V10（详见第三节）
 
 ---
 

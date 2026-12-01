@@ -4,18 +4,27 @@
 //!   nodes      节点树（文件夹 / 笔记），JSON 序列化
 //!   blobs      附件二进制
 //!   blob_meta  附件元信息（文件名、大小）
-//!   meta       库级信息（标题、id 计数器）
+//!   meta       库级信息（标题、id 计数器；加密时还有 kdf/dek/check）
+//!
+//! 加密是可选的：开启后 nodes / blobs / blob_meta / 标题都以密文写入，
+//! 只有 kdf / dek / check 三个元数据是明文（分别存放派生参数、被包裹的
+//! 数据密钥、密码校验块），库文件本身仍是合法的 redb 文件。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::{KdfParams, Vault};
+
 const NODES: TableDefinition<'static, u64, &'static [u8]> = TableDefinition::new("nodes");
 const BLOBS: TableDefinition<'static, u64, &'static [u8]> = TableDefinition::new("blobs");
 const BLOB_META: TableDefinition<'static, u64, &'static [u8]> = TableDefinition::new("blob_meta");
 const META: TableDefinition<'static, &'static str, &'static [u8]> = TableDefinition::new("meta");
+
+/// 打开加密库但没给密码时的错误前缀，UI 据此弹出解锁框
+pub const NEED_PASSWORD: &str = "NEED_PASSWORD";
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -75,11 +84,61 @@ pub struct Library {
     pub nodes: HashMap<u64, Node>,
     next_id: u64,
     db: Database,
+    vault: Option<Vault>,
+}
+
+/// 打开前的探测结果：只读元数据，不加载正文
+pub struct LibProbe {
+    pub encrypted: bool,
+    pub file_bytes: u64,
+}
+
+fn seal_opt(vault: Option<&Vault>, plain: &[u8]) -> Result<Vec<u8>> {
+    match vault {
+        Some(v) => v.seal(plain),
+        None => Ok(plain.to_vec()),
+    }
+}
+
+fn open_opt(vault: Option<&Vault>, data: &[u8]) -> Result<Vec<u8>> {
+    match vault {
+        Some(v) => v.open(data),
+        None => Ok(data.to_vec()),
+    }
 }
 
 impl Library {
-    /// 打开或新建一个库文件
+    /// 判断库文件是否加密（不打开、不加锁太久）
+    pub fn probe(path: impl AsRef<Path>) -> Result<LibProbe> {
+        let path = path.as_ref();
+        let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if !path.exists() || file_bytes == 0 {
+            return Ok(LibProbe {
+                encrypted: false,
+                file_bytes: 0,
+            });
+        }
+        let db = Database::open(path).map_err(|e| format!("不是有效的 InkBase 库：{}", e))?;
+        let encrypted = {
+            let rtxn = db.begin_read().map_err(err)?;
+            match rtxn.open_table(META) {
+                Ok(t) => matches!(t.get("kdf"), Ok(Some(_))),
+                Err(_) => false,
+            }
+        };
+        Ok(LibProbe {
+            encrypted,
+            file_bytes,
+        })
+    }
+
+    /// 打开或新建一个库文件（明文库）
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_password(path, None)
+    }
+
+    /// 打开或新建一个库文件；加密库必须提供正确密码
+    pub fn open_with_password(path: impl AsRef<Path>, password: Option<&str>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() {
@@ -88,10 +147,47 @@ impl Library {
         }
         let db = Database::create(&path).map_err(err)?;
 
+        // 1) 先读明文元数据，判断是否需要密码
+        let mut kdf: Option<KdfParams> = None;
+        let mut wrapped: Option<Vec<u8>> = None;
+        let mut check: Option<Vec<u8>> = None;
+        {
+            let rtxn = db.begin_read().map_err(err)?;
+            if let Ok(table) = rtxn.open_table(META) {
+                if let Ok(Some(v)) = table.get("kdf") {
+                    kdf = serde_json::from_slice(v.value()).ok();
+                }
+                if let Ok(Some(v)) = table.get("dek") {
+                    wrapped = Some(v.value().to_vec());
+                }
+                if let Ok(Some(v)) = table.get("check") {
+                    check = Some(v.value().to_vec());
+                }
+            }
+        }
+
+        let vault = match (kdf, wrapped) {
+            (Some(p), Some(w)) => {
+                let pw = match password {
+                    Some(pw) => pw,
+                    None => return Err(NEED_PASSWORD.to_string()),
+                };
+                let v = Vault::unlock(pw, &p, &w)?;
+                if let Some(c) = &check {
+                    if !v.verify_check(c) {
+                        return Err("密码错误".into());
+                    }
+                }
+                Some(v)
+            }
+            _ => None,
+        };
+        let vault_ref = vault.as_ref();
+
+        // 2) 加载节点树（密文逐条解密）
         let mut nodes: HashMap<u64, Node> = HashMap::new();
         let mut max_id = 0u64;
         let mut title = String::new();
-
         {
             let rtxn = db.begin_read().map_err(err)?;
             // 首次打开时表还不存在，忽略错误
@@ -100,19 +196,22 @@ impl Library {
                     let (k, v) = item.map_err(err)?;
                     let id = k.value();
                     max_id = max_id.max(id);
-                    if let Ok(node) = serde_json::from_slice::<Node>(v.value()) {
+                    let raw = open_opt(vault_ref, v.value())?;
+                    if let Ok(node) = serde_json::from_slice::<Node>(&raw) {
                         nodes.insert(id, node);
                     }
                 }
             }
             if let Ok(table) = rtxn.open_table(META) {
                 if let Ok(Some(v)) = table.get("next_id") {
-                    if let Ok(n) = serde_json::from_slice::<u64>(v.value()) {
+                    let raw = open_opt(vault_ref, v.value())?;
+                    if let Ok(n) = serde_json::from_slice::<u64>(&raw) {
                         max_id = max_id.max(n.saturating_sub(1));
                     }
                 }
                 if let Ok(Some(v)) = table.get("title") {
-                    if let Ok(t) = serde_json::from_slice::<String>(v.value()) {
+                    let raw = open_opt(vault_ref, v.value())?;
+                    if let Ok(t) = serde_json::from_slice::<String>(&raw) {
                         title = t;
                     }
                 }
@@ -132,7 +231,21 @@ impl Library {
             nodes,
             next_id: max_id + 1,
             db,
+            vault,
         })
+    }
+
+    /// 当前库是否已加密
+    pub fn is_encrypted(&self) -> bool {
+        self.vault.is_some()
+    }
+
+    fn enc(&self, plain: &[u8]) -> Result<Vec<u8>> {
+        seal_opt(self.vault.as_ref(), plain)
+    }
+
+    fn dec(&self, data: &[u8]) -> Result<Vec<u8>> {
+        open_opt(self.vault.as_ref(), data)
     }
 
     pub fn count_notes(&self) -> usize {
@@ -140,7 +253,8 @@ impl Library {
     }
 
     fn persist_node(&self, node: &Node) -> Result<()> {
-        let bytes = serde_json::to_vec(node).map_err(err)?;
+        let json = serde_json::to_vec(node).map_err(err)?;
+        let bytes = self.enc(&json)?;
         let wtxn = self.db.begin_write().map_err(err)?;
         {
             let mut table = wtxn.open_table(NODES).map_err(err)?;
@@ -161,10 +275,11 @@ impl Library {
     }
 
     fn persist_meta(&self, key: &'static str, value: &[u8]) -> Result<()> {
+        let bytes = self.enc(value)?;
         let wtxn = self.db.begin_write().map_err(err)?;
         {
             let mut table = wtxn.open_table(META).map_err(err)?;
-            table.insert(key, value).map_err(err)?;
+            table.insert(key, bytes.as_slice()).map_err(err)?;
         }
         wtxn.commit().map_err(err)?;
         Ok(())
@@ -371,19 +486,21 @@ impl Library {
     pub fn add_blob(&mut self, name: &str, bytes: &[u8]) -> Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
+        let enc_bytes = self.enc(bytes)?;
+        let meta = BlobMeta {
+            id,
+            name: name.to_string(),
+            size: bytes.len() as u64,
+            added: now(),
+        };
+        let meta_json = serde_json::to_vec(&meta).map_err(err)?;
+        let enc_meta = self.enc(&meta_json)?;
         let wtxn = self.db.begin_write().map_err(err)?;
         {
             let mut blobs = wtxn.open_table(BLOBS).map_err(err)?;
-            blobs.insert(id, bytes).map_err(err)?;
+            blobs.insert(id, enc_bytes.as_slice()).map_err(err)?;
             let mut metas = wtxn.open_table(BLOB_META).map_err(err)?;
-            let meta = BlobMeta {
-                id,
-                name: name.to_string(),
-                size: bytes.len() as u64,
-                added: now(),
-            };
-            let json = serde_json::to_vec(&meta).map_err(err)?;
-            metas.insert(id, json.as_slice()).map_err(err)?;
+            metas.insert(id, enc_meta.as_slice()).map_err(err)?;
         }
         wtxn.commit().map_err(err)?;
         let counter = serde_json::to_vec(&self.next_id).map_err(err)?;
@@ -395,14 +512,35 @@ impl Library {
         let rtxn = self.db.begin_read().ok()?;
         let table = rtxn.open_table(BLOB_META).ok()?;
         let v = table.get(id).ok()??;
-        serde_json::from_slice(v.value()).ok()
+        let raw = self.dec(v.value()).ok()?;
+        serde_json::from_slice(&raw).ok()
     }
 
     pub fn blob_bytes(&self, id: u64) -> Option<Vec<u8>> {
         let rtxn = self.db.begin_read().ok()?;
         let table = rtxn.open_table(BLOBS).ok()?;
         let v = table.get(id).ok()??;
-        Some(v.value().to_vec())
+        self.dec(v.value()).ok()
+    }
+
+    /// 库里全部附件 id（含孤儿附件）
+    pub fn blob_ids(&self) -> Vec<u64> {
+        let rtxn = match self.db.begin_read() {
+            Ok(t) => t,
+            Err(_) => return Vec::new(),
+        };
+        let table = match rtxn.open_table(BLOBS) {
+            Ok(t) => t,
+            Err(_) => return Vec::new(),
+        };
+        let mut ids = Vec::new();
+        if let Ok(iter) = table.iter() {
+            for item in iter.flatten() {
+                ids.push(item.0.value());
+            }
+        }
+        ids.sort_unstable();
+        ids
     }
 
     pub fn remove_blob(&mut self, id: u64) -> Result<()> {
@@ -490,6 +628,297 @@ impl Library {
             self.persist_node(&snapshot)?;
         }
         Ok(id)
+    }
+
+    // ---------- 统计与压缩整理 ----------
+
+    pub fn stats(&self) -> Stats {
+        let notes = self
+            .nodes
+            .values()
+            .filter(|n| n.is_note() && !n.deleted)
+            .count();
+        let folders = self
+            .nodes
+            .values()
+            .filter(|n| !n.is_note() && !n.deleted)
+            .count();
+        let trash = self.nodes.values().filter(|n| n.deleted).count();
+        let mut blobs = 0usize;
+        let mut blob_bytes = 0u64;
+        if let Ok(rtxn) = self.db.begin_read() {
+            if let Ok(table) = rtxn.open_table(BLOB_META) {
+                if let Ok(iter) = table.iter() {
+                    for item in iter.flatten() {
+                        blobs += 1;
+                        if let Ok(raw) = self.dec(item.1.value()) {
+                            if let Ok(m) = serde_json::from_slice::<BlobMeta>(&raw) {
+                                blob_bytes += m.size;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let file_bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        Stats {
+            notes,
+            folders,
+            trash,
+            blobs,
+            blob_bytes,
+            file_bytes,
+            encrypted: self.vault.is_some(),
+        }
+    }
+
+    /// 压缩整理：可选清空回收站、清理无主附件，然后真空压缩数据库文件。
+    /// 全过程由 redb 事务保护，失败不会损坏库。
+    pub fn tidy(&mut self, clear_trash: bool, drop_orphans: bool) -> Result<TidyReport> {
+        let before = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+
+        let mut trash_removed = 0usize;
+        if clear_trash {
+            let ids: Vec<u64> = self
+                .nodes
+                .values()
+                .filter(|n| n.deleted)
+                .map(|n| n.id)
+                .collect();
+            trash_removed = ids.len();
+            for id in ids {
+                self.forget_node(id)?;
+                self.nodes.remove(&id);
+            }
+        }
+
+        let mut orphans_removed = 0usize;
+        let mut orphans_bytes = 0u64;
+        if drop_orphans {
+            let used: HashSet<u64> = self
+                .nodes
+                .values()
+                .flat_map(|n| n.attachments.iter().copied())
+                .collect();
+            for id in self.blob_ids() {
+                if !used.contains(&id) {
+                    orphans_bytes += self.blob_meta(id).map(|m| m.size).unwrap_or(0);
+                    self.remove_blob(id)?;
+                    orphans_removed += 1;
+                }
+            }
+        }
+
+        // 真空压缩：把删除后残留的页真正还给文件系统
+        self.db
+            .compact()
+            .map_err(|e| format!("压缩失败：{}", e))?;
+
+        let after = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        Ok(TidyReport {
+            before,
+            after,
+            trash_removed,
+            orphans_removed,
+            orphans_bytes,
+        })
+    }
+
+    // ---------- 加密 ----------
+
+    /// 设置密码（Some）或取消加密（None）。
+    /// 因为明文↔密文的存储格式不同，这一步需要整库重写；
+    /// 全部写操作在同一个事务里完成，中途断电不会留下半加密的库。
+    pub fn set_password(&mut self, new_password: Option<&str>) -> Result<()> {
+        match new_password {
+            Some(pw) => {
+                if pw.is_empty() {
+                    return Err("密码不能为空".into());
+                }
+                let (vault, wrapped) = Vault::create(pw)?;
+                let check = vault.check_blob()?;
+                let kdf_json = serde_json::to_vec(&vault.params).map_err(err)?;
+                self.rewrite_all(Some(&vault), Some((kdf_json, wrapped, check)))?;
+                // 重写后旧版明文仍留在 redb 的 MVCC 旧页里，必须真空压缩才能真正抹掉
+                self.db
+                    .compact()
+                    .map_err(|e| format!("加密后清理残留明文失败：{}", e))?;
+                self.vault = Some(vault);
+            }
+            None => {
+                self.rewrite_all(None, None)?;
+                self.db
+                    .compact()
+                    .map_err(|e| format!("解密后整理失败：{}", e))?;
+                self.vault = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// 校验当前密码是否正确（不修改任何数据）
+    pub fn verify_password(&self, password: &str) -> bool {
+        let Some(v) = &self.vault else { return false };
+        let rtxn = match self.db.begin_read() {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        let table = match rtxn.open_table(META) {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        let wrapped = match table.get("dek") {
+            Ok(Some(v)) => v.value().to_vec(),
+            _ => return false,
+        };
+        Vault::unlock(password, &v.params.clone(), &wrapped).is_ok()
+    }
+
+    /// 改密码：只重新包裹数据密钥，不重写正文与附件（瞬间完成）
+    pub fn change_password(&mut self, old: &str, new: &str) -> Result<()> {
+        if new.is_empty() {
+            return Err("新密码不能为空".into());
+        }
+        let params = self
+            .vault
+            .as_ref()
+            .map(|v| v.params.clone())
+            .ok_or("这个库还没有设置密码")?;
+        let wrapped = {
+            let rtxn = self.db.begin_read().map_err(err)?;
+            let table = rtxn.open_table(META).map_err(err)?;
+            table
+                .get("dek")
+                .map_err(err)?
+                .map(|v| v.value().to_vec())
+                .ok_or("密钥数据缺失，无法修改密码")?
+        };
+        let mut vault = Vault::unlock(old, &params, &wrapped)?;
+        let (new_params, new_wrapped) = vault.rewrap(new)?;
+        let check = vault.check_blob()?;
+        let kdf_json = serde_json::to_vec(&new_params).map_err(err)?;
+
+        let wtxn = self.db.begin_write().map_err(err)?;
+        {
+            let mut table = wtxn.open_table(META).map_err(err)?;
+            table
+                .insert("kdf", kdf_json.as_slice())
+                .map_err(err)?;
+            table
+                .insert("dek", new_wrapped.as_slice())
+                .map_err(err)?;
+            table.insert("check", check.as_slice()).map_err(err)?;
+        }
+        wtxn.commit().map_err(err)?;
+
+        vault.params = new_params;
+        self.vault = Some(vault);
+        Ok(())
+    }
+
+    /// 用目标密钥重写全部数据。target=None 表示解密成明文库。
+    /// new_meta=Some((kdf_json, wrapped_dek, check)) 表示顺带写入新密钥元数据。
+    fn rewrite_all(
+        &mut self,
+        target: Option<&Vault>,
+        new_meta: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    ) -> Result<()> {
+        // 1) 用旧密钥把附件读成明文
+        let mut blobs: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut metas: Vec<(u64, Vec<u8>)> = Vec::new();
+        {
+            let rtxn = self.db.begin_read().map_err(err)?;
+            if let Ok(table) = rtxn.open_table(BLOBS) {
+                for item in table.iter().map_err(err)? {
+                    let (k, v) = item.map_err(err)?;
+                    blobs.push((k.value(), self.dec(v.value())?));
+                }
+            }
+            if let Ok(table) = rtxn.open_table(BLOB_META) {
+                for item in table.iter().map_err(err)? {
+                    let (k, v) = item.map_err(err)?;
+                    metas.push((k.value(), self.dec(v.value())?));
+                }
+            }
+        }
+
+        // 2) 单个事务写回
+        let wtxn = self.db.begin_write().map_err(err)?;
+        {
+            {
+                let mut table = wtxn.open_table(NODES).map_err(err)?;
+                for node in self.nodes.values() {
+                    let json = serde_json::to_vec(node).map_err(err)?;
+                    let enc = seal_opt(target, &json)?;
+                    table.insert(node.id, enc.as_slice()).map_err(err)?;
+                }
+            }
+            {
+                let mut table = wtxn.open_table(BLOBS).map_err(err)?;
+                for (id, plain) in &blobs {
+                    let enc = seal_opt(target, plain)?;
+                    table.insert(*id, enc.as_slice()).map_err(err)?;
+                }
+            }
+            {
+                let mut table = wtxn.open_table(BLOB_META).map_err(err)?;
+                for (id, plain) in &metas {
+                    let enc = seal_opt(target, plain)?;
+                    table.insert(*id, enc.as_slice()).map_err(err)?;
+                }
+            }
+            {
+                let mut table = wtxn.open_table(META).map_err(err)?;
+                let title = serde_json::to_vec(&self.title).map_err(err)?;
+                table
+                    .insert("title", seal_opt(target, &title)?.as_slice())
+                    .map_err(err)?;
+                let counter = serde_json::to_vec(&self.next_id).map_err(err)?;
+                table
+                    .insert("next_id", seal_opt(target, &counter)?.as_slice())
+                    .map_err(err)?;
+                match &new_meta {
+                    Some((kdf, dek, check)) => {
+                        table.insert("kdf", kdf.as_slice()).map_err(err)?;
+                        table.insert("dek", dek.as_slice()).map_err(err)?;
+                        table.insert("check", check.as_slice()).map_err(err)?;
+                    }
+                    None => {
+                        table.remove("kdf").map_err(err)?;
+                        table.remove("dek").map_err(err)?;
+                        table.remove("check").map_err(err)?;
+                    }
+                }
+            }
+        }
+        wtxn.commit().map_err(err)?;
+        Ok(())
+    }
+}
+
+/// 库统计
+pub struct Stats {
+    pub notes: usize,
+    pub folders: usize,
+    pub trash: usize,
+    pub blobs: usize,
+    pub blob_bytes: u64,
+    pub file_bytes: u64,
+    pub encrypted: bool,
+}
+
+/// 整理结果
+pub struct TidyReport {
+    pub before: u64,
+    pub after: u64,
+    pub trash_removed: usize,
+    pub orphans_removed: usize,
+    pub orphans_bytes: u64,
+}
+
+impl TidyReport {
+    pub fn saved(&self) -> u64 {
+        self.before.saturating_sub(self.after)
     }
 }
 
@@ -634,9 +1063,87 @@ pub fn selftest() -> Result<String> {
     }
     drop(reopen);
 
+    // ---- 压缩整理 ----
+    let mut lib2 = Library::open(&lib_path)?;
+    let junk = lib2.create_node(None, Kind::Note, "待清理")?;
+    lib2.save_body(junk, "临时内容")?;
+    lib2.trash(junk)?;
+    let orphan = lib2.add_blob("orphan.bin", &[7u8; 4096])?;
+    let rep = lib2.tidy(true, true)?;
+    if rep.trash_removed != 1 {
+        return Err(format!("整理时清空回收站异常：{}", rep.trash_removed));
+    }
+    if rep.orphans_removed != 1 {
+        return Err(format!("整理时清理无主附件异常：{}", rep.orphans_removed));
+    }
+    if lib2.blob_bytes(orphan).is_some() {
+        return Err("无主附件没被真正删除".into());
+    }
+    if lib2.count_notes() != 1 {
+        return Err("整理后笔记数异常".into());
+    }
+
+    // ---- 加密 ----
+    lib2.set_password(Some("测试密码123"))?;
+    if !lib2.is_encrypted() {
+        return Err("加密标记未生效".into());
+    }
+    drop(lib2);
+
+    let raw = std::fs::read(&lib_path).map_err(err)?;
+    if raw.windows(6).any(|w| w == "麒麟".as_bytes()) {
+        return Err("加密后库文件里仍能搜到明文正文".into());
+    }
+
+    if !Library::probe(&lib_path)?.encrypted {
+        return Err("探测不到加密标记".into());
+    }
+    match Library::open(&lib_path) {
+        Err(e) if e == NEED_PASSWORD => {}
+        Err(e) => return Err(format!("加密库未正确要求密码：{}", e)),
+        Ok(_) => return Err("加密库竟然直接打开了".into()),
+    }
+    if Library::open_with_password(&lib_path, Some("错误密码")).is_ok() {
+        return Err("错误密码竟然能打开加密库".into());
+    }
+
+    let mut lib3 = Library::open_with_password(&lib_path, Some("测试密码123"))?;
+    if lib3.search("麒麟").len() != 1 {
+        return Err("解密后正文搜索异常".into());
+    }
+    let att = lib3
+        .nodes
+        .values()
+        .flat_map(|n| n.attachments.iter().copied())
+        .next()
+        .ok_or("解密后找不到附件")?;
+    if lib3.blob_bytes(att).as_deref() != Some(&b"hello attachment"[..]) {
+        return Err("解密后附件内容异常".into());
+    }
+
+    // ---- 改密码（只换包裹密钥，不动数据）----
+    lib3.change_password("测试密码123", "新密码456")?;
+    drop(lib3);
+    if Library::open_with_password(&lib_path, Some("测试密码123")).is_ok() {
+        return Err("改密码后旧密码仍然有效".into());
+    }
+    let mut lib4 = Library::open_with_password(&lib_path, Some("新密码456"))?;
+    if lib4.search("麒麟").len() != 1 {
+        return Err("改密码后数据异常".into());
+    }
+
+    // ---- 取消加密 ----
+    lib4.set_password(None)?;
+    drop(lib4);
+    let lib5 = Library::open(&lib_path)?;
+    if lib5.count_notes() != 1 || lib5.search("麒麟").len() != 1 {
+        return Err("取消加密后数据不一致".into());
+    }
+    drop(lib5);
+
     let _ = std::fs::remove_dir_all(&dir);
     Ok(format!(
-        "自检通过：节点树 / 正文 / 搜索 / 附件 / 导出 / 回收站 / 持久化 均正常（库文件 {} 字节）",
+        "自检通过：节点树 / 正文 / 搜索 / 附件 / 导出 / 回收站 / 持久化 / 压缩整理 / 加密·改密·解密 均正常（库文件 {} 字节）",
         size
     ))
 }

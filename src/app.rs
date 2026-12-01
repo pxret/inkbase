@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use eframe::egui;
 use egui::{Align2, Color32, FontFamily, FontId, RichText};
 
+use crate::crypto;
 use crate::md;
 use crate::picker::{home_dir, PickMode, Picker, PickerEvent, Purpose};
 use crate::store::{fmt_time, human_size, Kind, Library, Node};
@@ -17,11 +18,38 @@ enum ViewMode {
     Preview,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Dialog {
     About,
     Shortcuts,
     Purge(u64),
+    /// 打开加密库时输入密码
+    Unlock {
+        path: PathBuf,
+        pwd: String,
+        err: Option<String>,
+        size: u64,
+    },
+    /// 压缩整理 / 统计
+    Maintain {
+        clear_trash: bool,
+        drop_orphans: bool,
+        report: Option<String>,
+    },
+    /// 设置 / 修改 / 取消密码
+    Password {
+        mode: PwMode,
+        old: String,
+        p1: String,
+        p2: String,
+        err: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PwMode {
+    Set,
+    Change,
+    Remove,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -188,7 +216,24 @@ impl InkApp {
     }
 
     fn open_library(&mut self, path: PathBuf) {
-        match Library::open(&path) {
+        // 加密库先弹解锁框，不直接读取
+        if let Ok(probe) = Library::probe(&path) {
+            if probe.encrypted {
+                self.dialog = Some(Dialog::Unlock {
+                    path,
+                    pwd: String::new(),
+                    err: None,
+                    size: probe.file_bytes,
+                });
+                return;
+            }
+        }
+        self.open_library_direct(path, None);
+    }
+
+    fn open_library_direct(&mut self, path: PathBuf, password: Option<&str>) {
+        self.flush();
+        match Library::open_with_password(&path, password) {
             Ok(lib) => {
                 let first = lib
                     .nodes
@@ -197,6 +242,7 @@ impl InkApp {
                     .min_by_key(|n| n.updated)
                     .map(|n| n.id);
                 let notes = lib.count_notes();
+                let locked = lib.is_encrypted();
                 self.lib = Some(lib);
                 self.lib_error = None;
                 self.config.last_library = Some(path.to_string_lossy().to_string());
@@ -205,10 +251,22 @@ impl InkApp {
                 self.selected = None;
                 self.draft.clear();
                 self.draft_of = None;
-                self.set_status(&format!("已打开知识库，共 {} 条笔记", notes));
+                self.set_status(&format!(
+                    "已打开知识库，共 {} 条笔记{}",
+                    notes,
+                    if locked { "（已加密）" } else { "" }
+                ));
                 if let Some(id) = first {
                     self.select(id);
                 }
+            }
+            Err(e) if e == crate::store::NEED_PASSWORD => {
+                self.dialog = Some(Dialog::Unlock {
+                    path,
+                    pwd: String::new(),
+                    err: None,
+                    size: 0,
+                });
             }
             Err(e) => {
                 self.lib_error = Some(format!("打开失败：{}", e));
@@ -435,6 +493,8 @@ impl InkApp {
     // ---------------- 顶部菜单 ----------------
 
     fn top_bar(&mut self, ctx: &egui::Context) {
+        let encrypted = self.lib.as_ref().map(|l| l.is_encrypted()).unwrap_or(false);
+        let has_lib = self.lib.is_some();
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("文件", |ui| {
@@ -499,6 +559,49 @@ impl InkApp {
                         self.picker_purpose = Some(Purpose::ExportDir);
                         ui.close_menu();
                     }
+                    ui.separator();
+                    ui.add_enabled_ui(has_lib, |ui| {
+                        if ui.button("库维护 / 压缩整理…").clicked() {
+                            self.dialog = Some(Dialog::Maintain {
+                                clear_trash: false,
+                                drop_orphans: false,
+                                report: None,
+                            });
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if encrypted {
+                            if ui.button("修改密码…").clicked() {
+                                self.dialog = Some(Dialog::Password {
+                                    mode: PwMode::Change,
+                                    old: String::new(),
+                                    p1: String::new(),
+                                    p2: String::new(),
+                                    err: None,
+                                });
+                                ui.close_menu();
+                            }
+                            if ui.button("取消加密…").clicked() {
+                                self.dialog = Some(Dialog::Password {
+                                    mode: PwMode::Remove,
+                                    old: String::new(),
+                                    p1: String::new(),
+                                    p2: String::new(),
+                                    err: None,
+                                });
+                                ui.close_menu();
+                            }
+                        } else if ui.button("设置密码…").clicked() {
+                            self.dialog = Some(Dialog::Password {
+                                mode: PwMode::Set,
+                                old: String::new(),
+                                p1: String::new(),
+                                p2: String::new(),
+                                err: None,
+                            });
+                            ui.close_menu();
+                        }
+                    });
                     ui.separator();
                     if ui.button("退出").clicked() {
                         self.flush();
@@ -1442,6 +1545,14 @@ impl InkApp {
                             .small()
                             .weak(),
                     );
+                    if lib.is_encrypted() {
+                        ui.separator();
+                        ui.label(
+                            RichText::new("已加密")
+                                .small()
+                                .color(Color32::from_rgb(30, 120, 80)),
+                        );
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.dirty {
@@ -1556,6 +1667,323 @@ impl InkApp {
                     self.set_status("已彻底删除");
                     self.dialog = None;
                 } else if !open || cancel {
+                    self.dialog = None;
+                }
+            }
+            Some(Dialog::Unlock { .. }) => {
+                let (path, mut pwd, err, size) = match &self.dialog {
+                    Some(Dialog::Unlock {
+                        path, pwd, err, size, ..
+                    }) => (path.clone(), pwd.clone(), err.clone(), *size),
+                    _ => (PathBuf::new(), String::new(), None, 0),
+                };
+                let mut open = true;
+                let mut unlock = false;
+                let mut cancel = false;
+                egui::Window::new("解锁知识库")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new(path.to_string_lossy().to_string())
+                                .small()
+                                .weak(),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(format!(
+                            "这个库已加密（{}），请输入密码：",
+                            human_size(size)
+                        ));
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut pwd)
+                                .password(true)
+                                .hint_text("密码"),
+                        );
+                        if resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            unlock = true;
+                        }
+                        if let Some(e) = &err {
+                            ui.colored_label(Color32::from_rgb(200, 70, 70), e.as_str());
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("解锁").clicked() {
+                                unlock = true;
+                            }
+                            if ui.button("取消").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                if let Some(Dialog::Unlock { pwd: p, .. }) = self.dialog.as_mut() {
+                    *p = pwd.clone();
+                }
+                if unlock {
+                    self.dialog = None;
+                    self.open_library_direct(path, Some(&pwd));
+                } else if cancel || !open {
+                    self.dialog = None;
+                    self.set_status("已取消打开加密库");
+                }
+            }
+            Some(Dialog::Maintain { .. }) => {
+                let mut open = true;
+                let mut do_tidy = false;
+                let mut cancel = false;
+                egui::Window::new("库维护")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        if let Some(Dialog::Maintain {
+                            clear_trash,
+                            drop_orphans,
+                            report,
+                        }) = self.dialog.as_mut()
+                        {
+                            if let Some(lib) = &self.lib {
+                                let s = lib.stats();
+                                egui::Grid::new("libstats")
+                                    .num_columns(2)
+                                    .spacing([18.0, 5.0])
+                                    .show(ui, |ui| {
+                                        for (k, v) in [
+                                            ("笔记", format!("{} 条", s.notes)),
+                                            ("文件夹", format!("{} 个", s.folders)),
+                                            ("回收站", format!("{} 条", s.trash)),
+                                            (
+                                                "附件",
+                                                format!(
+                                                    "{} 个 / {}",
+                                                    s.blobs,
+                                                    human_size(s.blob_bytes)
+                                                ),
+                                            ),
+                                            ("库文件", human_size(s.file_bytes)),
+                                            (
+                                                "加密",
+                                                if s.encrypted {
+                                                    "已开启"
+                                                } else {
+                                                    "未开启"
+                                                }
+                                                .to_string(),
+                                            ),
+                                        ] {
+                                            ui.label(RichText::new(k).weak());
+                                            ui.label(v);
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
+                            ui.separator();
+                            ui.label("整理选项：");
+                            ui.checkbox(clear_trash, "清空回收站（彻底删除）");
+                            ui.checkbox(drop_orphans, "清理无主附件（不再被笔记引用）");
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "整理会真空压缩数据库，回收已删除内容占用的空间。",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                            if let Some(r) = report {
+                                ui.add_space(6.0);
+                                ui.colored_label(Color32::from_rgb(30, 120, 80), r.as_str());
+                            }
+                            ui.add_space(8.0);
+                            if ui.button("立即整理").clicked() {
+                                do_tidy = true;
+                            }
+                            if ui.button("关闭").clicked() {
+                                cancel = true;
+                            }
+                        }
+                    });
+                if do_tidy {
+                    let opts = match &self.dialog {
+                        Some(Dialog::Maintain {
+                            clear_trash,
+                            drop_orphans,
+                            ..
+                        }) => (*clear_trash, *drop_orphans),
+                        _ => (false, false),
+                    };
+                    self.flush();
+                    if let Some(lib) = self.lib.as_mut() {
+                        match lib.tidy(opts.0, opts.1) {
+                            Ok(r) => {
+                                let msg = format!(
+                                    "整理完成：清空 {} 条、清理附件 {} 个（{}），文件 {} → {}，节省 {}",
+                                    r.trash_removed,
+                                    r.orphans_removed,
+                                    human_size(r.orphans_bytes),
+                                    human_size(r.before),
+                                    human_size(r.after),
+                                    human_size(r.saved())
+                                );
+                                if let Some(Dialog::Maintain { report, .. }) =
+                                    self.dialog.as_mut()
+                                {
+                                    *report = Some(msg);
+                                }
+                                self.set_status("库整理完成");
+                            }
+                            Err(e) => {
+                                if let Some(Dialog::Maintain { report, .. }) =
+                                    self.dialog.as_mut()
+                                {
+                                    *report = Some(format!("整理失败：{}", e));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !open || cancel {
+                    self.dialog = None;
+                }
+            }
+            Some(Dialog::Password { .. }) => {
+                let (mode, mut old, mut p1, mut p2, err) = match &self.dialog {
+                    Some(Dialog::Password {
+                        mode, old, p1, p2, err,
+                    }) => (*mode, old.clone(), p1.clone(), p2.clone(), err.clone()),
+                    _ => (
+                        PwMode::Set,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        None,
+                    ),
+                };
+                let title = match mode {
+                    PwMode::Set => "设置密码",
+                    PwMode::Change => "修改密码",
+                    PwMode::Remove => "取消加密",
+                };
+                let mut open = true;
+                let mut submit = false;
+                let mut cancel = false;
+                egui::Window::new(title)
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        match mode {
+                            PwMode::Set => {
+                                ui.label("开启后，标题、正文与附件都会以密文写入库文件。");
+                                ui.label(
+                                    RichText::new(crypto::algo_note()).small().weak(),
+                                );
+                                ui.add_space(6.0);
+                                ui.label("新密码：");
+                                ui.add(egui::TextEdit::singleline(&mut p1).password(true));
+                                ui.label("再输一次：");
+                                ui.add(egui::TextEdit::singleline(&mut p2).password(true));
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("首次加密需要重写整库，请耐心等待。")
+                                        .small()
+                                        .weak(),
+                                );
+                            }
+                            PwMode::Change => {
+                                ui.label("只需重新包裹数据密钥，正文和附件不会重写。");
+                                ui.add_space(6.0);
+                                ui.label("当前密码：");
+                                ui.add(egui::TextEdit::singleline(&mut old).password(true));
+                                ui.label("新密码：");
+                                ui.add(egui::TextEdit::singleline(&mut p1).password(true));
+                                ui.label("再输一次：");
+                                ui.add(egui::TextEdit::singleline(&mut p2).password(true));
+                            }
+                            PwMode::Remove => {
+                                ui.label(
+                                    RichText::new("取消后，库内内容将以明文保存。")
+                                        .color(Color32::from_rgb(190, 90, 30)),
+                                );
+                                ui.add_space(6.0);
+                                ui.label("当前密码：");
+                                ui.add(egui::TextEdit::singleline(&mut old).password(true));
+                            }
+                        }
+                        if let Some(e) = &err {
+                            ui.add_space(6.0);
+                            ui.colored_label(Color32::from_rgb(200, 70, 70), e.as_str());
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("确定").clicked() {
+                                submit = true;
+                            }
+                            if ui.button("取消").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                if let Some(Dialog::Password {
+                    old: o, p1: a, p2: b, ..
+                }) = self.dialog.as_mut()
+                {
+                    *o = old.clone();
+                    *a = p1.clone();
+                    *b = p2.clone();
+                }
+                if submit {
+                    let result: std::result::Result<(), String> = match mode {
+                        PwMode::Set | PwMode::Change => {
+                            if p1 != p2 {
+                                Err("两次输入的密码不一致".into())
+                            } else if p1.is_empty() {
+                                Err("密码不能为空".into())
+                            } else {
+                                self.flush();
+                                match self.lib.as_mut() {
+                                    Some(lib) if mode == PwMode::Set => {
+                                        lib.set_password(Some(&p1))
+                                    }
+                                    Some(lib) => lib.change_password(&old, &p1),
+                                    None => Err("没有打开的库".into()),
+                                }
+                            }
+                        }
+                        PwMode::Remove => {
+                            self.flush();
+                            match self.lib.as_ref() {
+                                Some(lib) if lib.verify_password(&old) => {
+                                    match self.lib.as_mut() {
+                                        Some(lib) => lib.set_password(None),
+                                        None => Err("没有打开的库".into()),
+                                    }
+                                }
+                                Some(_) => Err("当前密码错误".into()),
+                                None => Err("没有打开的库".into()),
+                            }
+                        }
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.dialog = None;
+                            self.set_status(match mode {
+                                PwMode::Set => "密码已设置，库已加密",
+                                PwMode::Change => "密码已修改",
+                                PwMode::Remove => "已取消加密",
+                            });
+                        }
+                        Err(e) => {
+                            if let Some(Dialog::Password { err, .. }) = self.dialog.as_mut() {
+                                *err = Some(e);
+                            }
+                        }
+                    }
+                } else if cancel || !open {
                     self.dialog = None;
                 }
             }
