@@ -52,12 +52,18 @@ jobs:
       - name: 安装目标架构的编译工具
         run: |
           if [ "${{ matrix.cross }}" = "true" ]; then
-            # 交叉编译只需要 aarch64 的 gcc，libc6-dev-arm64-cross 会由它自动带入。
-            # 千万不要装任何 :arm64 的 multiarch 包（如 libx11-dev:arm64）：
-            # 它们会连带装 libc6-dev:arm64，与 *-cross 包互斥，导致
-            # 交叉 gcc 找不到 crti.o 而链接失败。
-            # 本项目 x11 相关库都是运行时 dlopen，链接期不需要目标架构的系统库。
-            apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+            # 只装交叉 gcc，不装任何 :arm64 的 multiarch 包：
+            # 那会连带装 libc6-dev:arm64，与 *-cross 包互斥。
+            # 注意 libc6-dev-arm64-cross 在 Debian 里只是 gcc 的 Recommended 包，
+            # 加了 --no-install-recommends 就会被跳过，导致链接时报 cannot find crti.o，
+            # 所以这里必须显式点名安装。
+            apt-get install -y --no-install-recommends \
+              gcc-aarch64-linux-gnu \
+              libc6-dev-arm64-cross
+            # 自检：确认交叉启动文件真的存在，缺了立刻失败，不要等到链接阶段
+            CRTI=$(aarch64-linux-gnu-gcc -print-file-name=crti.o)
+            echo "crti.o -> $CRTI"
+            test -f "$CRTI" || { echo "::error::交叉工具链缺少 crti.o"; exit 1; }
           else
             apt-get install -y --no-install-recommends \
               libx11-dev libxcursor-dev libxrandr-dev libxi-dev
@@ -76,6 +82,7 @@ jobs:
 
       - name: 安装 Rust
         env:
+          HOME: /root
           CARGO_HOME: /root/.cargo
           RUSTUP_HOME: /root/.rustup
         run: |
