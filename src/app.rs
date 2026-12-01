@@ -1079,30 +1079,49 @@ impl InkApp {
                 let deleted = self.lib.as_ref().map(|l| l.deleted_nodes()).unwrap_or_default();
                 ui.separator();
                 let header = format!("🗑 回收站 ({})", deleted.len());
-                egui::CollapsingHeader::new(RichText::new(header).size(13.0))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        if deleted.is_empty() {
-                            ui.label(RichText::new("空").weak().small());
-                        }
-                        for id in deleted.iter().take(50) {
-                            let title = self
-                                .lib
-                                .as_ref()
-                                .and_then(|l| l.nodes.get(id))
-                                .map(|n| n.title.clone())
-                                .unwrap_or_default();
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(title).small());
-                                if ui.small_button("恢复").clicked() {
-                                    acts.push(Act::Restore(*id));
-                                }
-                                if ui.small_button("彻底删除").clicked() {
-                                    acts.push(Act::Purge(*id));
-                                }
-                            });
-                        }
-                    });
+                // 必须固定 id：CollapsingHeader 的 id 默认来自标题文字，
+                // (0)→(1) 一变 egui 就当成新控件，展开状态被 default_open(false) 重置，
+                // 看起来就是“移入后展不开”。用 push_id 给控件一个稳定作用域。
+                ui.push_id("inkbase-trash-header", |ui| {
+                    egui::CollapsingHeader::new(RichText::new(header).size(13.0))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            if deleted.is_empty() {
+                                ui.label(RichText::new("空").weak().small());
+                            } else {
+                                // 展开内容单独滚动，条目多时不会被面板底部裁掉
+                                egui::ScrollArea::vertical()
+                                    .max_height(180.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        for id in deleted.iter().take(200) {
+                                            let (title, kind) = self
+                                                .lib
+                                                .as_ref()
+                                                .and_then(|l| l.nodes.get(id))
+                                                .map(|n| (n.title.clone(), n.kind))
+                                                .unwrap_or((String::new(), Kind::Note));
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(if kind == Kind::Folder {
+                                                        format!("📁 {}", title)
+                                                    } else {
+                                                        format!("📄 {}", title)
+                                                    })
+                                                    .small(),
+                                                );
+                                                if ui.small_button("恢复").clicked() {
+                                                    acts.push(Act::Restore(*id));
+                                                }
+                                                if ui.small_button("彻底删除").clicked() {
+                                                    acts.push(Act::Purge(*id));
+                                                }
+                                            });
+                                        }
+                                    });
+                            }
+                        });
+                });
             });
 
         if let Some((id, name, commit)) = rename_commit {
