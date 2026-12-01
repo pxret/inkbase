@@ -145,6 +145,9 @@ pub struct InkApp {
     hits: Vec<(u64, String, String)>,
     last_query: String,
     renaming: Option<(u64, String)>,
+    /// 只在进入重命名的第一帧把焦点交给输入框，之后不能再每帧抢焦点，
+    /// 否则 egui 的 lost_focus() 永远不会触发，按 Enter 也提交不了。
+    rename_focus_pending: bool,
     title_buf: String,
     dialog: Option<Dialog>,
     picker: Option<Picker>,
@@ -181,6 +184,7 @@ impl InkApp {
             hits: Vec::new(),
             last_query: String::new(),
             renaming: None,
+            rename_focus_pending: false,
             title_buf: String::new(),
             dialog: None,
             picker: None,
@@ -375,6 +379,7 @@ impl InkApp {
                             self.selected = None;
                             self.select(id);
                             self.renaming = Some((id, "新建笔记".to_string()));
+                            self.rename_focus_pending = true;
                             self.set_status("已新建笔记");
                         }
                         Err(e) => self.lib_error = Some(e),
@@ -391,6 +396,7 @@ impl InkApp {
                             }
                             self.expanded.insert(id);
                             self.renaming = Some((id, "新建文件夹".to_string()));
+                            self.rename_focus_pending = true;
                             self.set_status("已新建文件夹");
                         }
                         Err(e) => self.lib_error = Some(e),
@@ -401,6 +407,7 @@ impl InkApp {
                 if let Some(lib) = &self.lib {
                     if let Some(n) = lib.nodes.get(&id) {
                         self.renaming = Some((id, n.title.clone()));
+                        self.rename_focus_pending = true;
                     }
                 }
             }
@@ -964,20 +971,30 @@ impl InkApp {
                                 );
                                 if let Some((_, buf)) = self.renaming.as_mut() {
                                     let te = egui::TextEdit::singleline(buf)
+                                        .id(egui::Id::new(("rename", row.id)))
                                         .desired_width(edit_rect.width())
                                         .font(egui::TextStyle::Body);
                                     let out = ui.put(edit_rect, te);
-                                    out.request_focus();
-                                    if out.lost_focus() {
-                                        let enter =
-                                            ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                        if !esc {
-                                            let _ = enter;
+
+                                    if self.rename_focus_pending {
+                                        // 只在进入重命名的第一帧抢焦点。
+                                        // 每帧都 request_focus 会让 lost_focus 永远不触发。
+                                        out.request_focus();
+                                        self.rename_focus_pending = false;
+                                    } else {
+                                        let focused = out.has_focus();
+                                        let enter = focused
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let esc = focused
+                                            && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                        if enter {
+                                            rename_commit = Some((row.id, buf.clone(), true));
+                                        } else if esc {
                                             rename_commit =
-                                                Some((row.id, buf.clone(), true));
-                                        } else {
-                                            rename_commit = Some((row.id, String::new(), false));
+                                                Some((row.id, String::new(), false));
+                                        } else if out.lost_focus() {
+                                            // 点击别处 = 提交
+                                            rename_commit = Some((row.id, buf.clone(), true));
                                         }
                                     }
                                 }
@@ -1103,6 +1120,7 @@ impl InkApp {
                 }
             }
             self.renaming = None;
+            self.rename_focus_pending = false;
         }
 
         for act in acts {
