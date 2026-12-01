@@ -2,3 +2,8 @@
 **/*.rs.bk
 .cargo/config.toml
 /dist
+.runs.json
+.jobs.json
+.log*.txt
+.c.json
+.tmpgh/
