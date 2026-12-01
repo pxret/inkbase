@@ -49,22 +49,17 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - name: 安装目标架构的编译工具与图形库
+      - name: 安装目标架构的编译工具
         run: |
           if [ "${{ matrix.cross }}" = "true" ]; then
-            dpkg --add-architecture arm64
-            apt-get -o Acquire::Retries=3 update
-            apt-get install -y --no-install-recommends \
-              gcc-aarch64-linux-gnu \
-              libwayland-dev:arm64 \
-              libxkbcommon-dev:arm64 \
-              libx11-dev:arm64 \
-              libxcursor-dev:arm64 \
-              libxrandr-dev:arm64 \
-              libxi-dev:arm64
+            # 交叉编译只需要 aarch64 的 gcc，libc6-dev-arm64-cross 会由它自动带入。
+            # 千万不要装任何 :arm64 的 multiarch 包（如 libx11-dev:arm64）：
+            # 它们会连带装 libc6-dev:arm64，与 *-cross 包互斥，导致
+            # 交叉 gcc 找不到 crti.o 而链接失败。
+            # 本项目 x11 相关库都是运行时 dlopen，链接期不需要目标架构的系统库。
+            apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
           else
             apt-get install -y --no-install-recommends \
-              libwayland-dev libxkbcommon-dev \
               libx11-dev libxcursor-dev libxrandr-dev libxi-dev
           fi
 
@@ -80,26 +75,26 @@ jobs:
             ${{ runner.os }}-${{ matrix.target }}-
 
       - name: 安装 Rust
+        env:
+          CARGO_HOME: /root/.cargo
+          RUSTUP_HOME: /root/.rustup
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain stable
-          . "$HOME/.cargo/env"
-          rustup target add ${{ matrix.target }}
-          rustc --version
+            | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          /root/.cargo/bin/rustup target add ${{ matrix.target }}
+          /root/.cargo/bin/rustc --version
 
       - name: 编译
         env:
+          CARGO_HOME: /root/.cargo
+          RUSTUP_HOME: /root/.rustup
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          PKG_CONFIG_ALLOW_CROSS: "1"
-          PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
         run: |
-          . "$HOME/.cargo/env"
-          cargo build --release --locked --target ${{ matrix.target }}
+          /root/.cargo/bin/cargo build --release --locked --target ${{ matrix.target }}
 
       - name: 打包
         run: |
-          . "$HOME/.cargo/env"
           mkdir -p out
           cp "target/${{ matrix.target }}/release/inkbase" "out/inkbase"
           if [ "${{ matrix.cross }}" = "true" ]; then
