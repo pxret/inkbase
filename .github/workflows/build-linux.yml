@@ -4,6 +4,11 @@ name: Build Linux
 #   1. 推到 main/master 分支时自动编译
 #   2. 打 tag（如 v0.1.0）时编译并自动发布 Release
 #   3. 在网页 Actions 页面点 "Run workflow" 手动触发
+# 发布 Release 需要写权限；GitHub 默认给的是只读，
+# 不加这行会报 Resource not accessible by integration
+permissions:
+  contents: write
+
 on:
   push:
     branches: [main, master]
@@ -130,9 +135,46 @@ jobs:
           path: out/
           if-no-files-found: error
 
-      - name: 发布 Release（仅打 tag 时）
-        if: startsWith(github.ref, 'refs/tags/')
+  # 单独一个任务负责发 Release：两个构建任务并行往同一个 Release 传附件会互相打架
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: linux
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 收集产物
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 列出文件
+        run: ls -lh dist
+
+      - name: 发布 Release
         uses: softprops/action-gh-release@v2
         with:
-          files: out/${{ matrix.artifact }}
+          files: dist/*
           fail_on_unmatched_files: true
+          body: |
+            ## 下载哪个
+
+            | 文件 | 适用机器 |
+            | --- | --- |
+            | `inkbase-linux-arm64` | 银河麒麟 V10 / 飞腾 / 鲲鹏（ARM64） |
+            | `inkbase-linux-x64` | 普通 x86_64 Linux |
+
+            ## 在麒麟上运行
+
+            ```bash
+            chmod +x inkbase-linux-arm64
+            ./inkbase-linux-arm64 --demo
+            ```
+
+            依赖 X11 + OpenGL（麒麟 V10 桌面自带）。glibc 要求见同目录 `glibc-required.txt`。
+
+            ## 本版更新
+
+            - 新增 **Word (.docx) 导入**：标题层级、粗体/斜体/删除线、有序/无序列表、
+              表格、图片全部转成 Markdown，图片自动存为该笔记的附件
+            - 支持把 `.docx` 直接拖进窗口导入
+            - 新增 `--docx-test 文件.docx`，可在不入库的情况下预览转换结果
