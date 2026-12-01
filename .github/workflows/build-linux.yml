@@ -31,7 +31,11 @@ jobs:
     steps:
       - name: 安装基础工具
         run: |
-          apt-get update
+          # Debian 11 已于 2026-08 结束安全支持，bullseye-security 源里的包已被下架，
+          # 保留该源会导致 apt 下载 404（索引里有、仓库里没有）。
+          # 编译只需要 main / updates 源里的工具，因此直接去掉 security 源。
+          sed -i '/security/d' /etc/apt/sources.list
+          apt-get -o Acquire::Retries=3 update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git pkg-config build-essential file
 
@@ -41,7 +45,7 @@ jobs:
         run: |
           if [ "${{ matrix.cross }}" = "true" ]; then
             dpkg --add-architecture arm64
-            apt-get update
+            apt-get -o Acquire::Retries=3 update
             apt-get install -y --no-install-recommends \
               gcc-aarch64-linux-gnu \
               libwayland-dev:arm64 \
