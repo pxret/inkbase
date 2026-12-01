@@ -18,6 +18,7 @@ jobs:
     # 若用 ubuntu-22.04 直接编，产物会要求 GLIBC_2.35，在麒麟上会报
     # "GLIBC_2.34 not found" 而无法启动。
     container: debian:bullseye
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -29,13 +30,20 @@ jobs:
             artifact: inkbase-linux-x64
             cross: false
     steps:
+      - name: 切换到 Debian 归档源
+        run: |
+          # Debian 11 已于 2026-08 结束安全支持，官方源里的包陆续下架：
+          # 索引还在、.deb 文件已经 404，且 main 源的版本比镜像里已装的旧，apt 会拒绝降级。
+          # archive.debian.org 保留完整快照且版本自洽，因此整体切到归档站。
+          printf 'deb http://archive.debian.org/debian bullseye main\n' > /etc/apt/sources.list
+          printf 'deb http://archive.debian.org/debian bullseye-updates main\n' >> /etc/apt/sources.list
+          printf 'deb http://archive.debian.org/debian-security bullseye-security main\n' >> /etc/apt/sources.list
+          # 归档站的 Release 签名早已过期，必须关掉 Valid-Until 校验
+          printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/99archive
+          apt-get update
+
       - name: 安装基础工具
         run: |
-          # Debian 11 已于 2026-08 结束安全支持，bullseye-security 源里的包已被下架，
-          # 保留该源会导致 apt 下载 404（索引里有、仓库里没有）。
-          # 编译只需要 main / updates 源里的工具，因此直接去掉 security 源。
-          sed -i '/security/d' /etc/apt/sources.list
-          apt-get -o Acquire::Retries=3 update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git pkg-config build-essential file
 
