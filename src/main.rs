@@ -64,11 +64,21 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([880.0, 560.0])
+        .with_title("InkBase — 本地知识库");
+    // 用环境变量固定窗口位置，便于自动化验证；正常启动不受影响
+    if let (Ok(x), Ok(y)) = (
+        std::env::var("INKBASE_WIN_X"),
+        std::env::var("INKBASE_WIN_Y"),
+    ) {
+        if let (Ok(x), Ok(y)) = (x.parse::<f32>(), y.parse::<f32>()) {
+            viewport = viewport.with_position([x, y]);
+        }
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([880.0, 560.0])
-            .with_title("InkBase — 本地知识库"),
+        viewport,
         ..Default::default()
     };
 
