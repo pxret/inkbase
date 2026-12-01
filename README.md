@@ -60,7 +60,7 @@ bash build-kylin.sh
 # 麒麟 V10 基于 Debian/Ubuntu，用 apt
 sudo apt install -y build-essential pkg-config curl \
     libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
-    libxkbcommon-dev libwayland-dev libgl1-mesa-dev fonts-noto-cjk
+    libgl1-mesa-dev fonts-noto-cjk
 
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 source $HOME/.cargo/env
@@ -79,7 +79,14 @@ bash packaging/install.sh     # 拷到 /opt/inkbase 并注册 .desktop
 
 ## 三、用 GitHub Actions 云端编出 ARM64 版（不用装任何环境）
 
-仓库里已带好 `.github/workflows/build-linux.yml`，推到 GitHub 后自动编出两个产物：
+**已经编好了，直接下**：<https://github.com/pxret/inkbase/releases/tag/v0.1.0>
+
+```bash
+wget https://github.com/pxret/inkbase/releases/download/v0.1.0/inkbase-linux-arm64
+chmod +x inkbase-linux-arm64 && ./inkbase-linux-arm64 --demo
+```
+
+仓库里也带好了 `.github/workflows/build-linux.yml`，推到 GitHub 后自动编出两个产物：
 
 | 产物 | 适用机器 |
 | --- | --- |
