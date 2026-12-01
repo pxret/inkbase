@@ -171,12 +171,17 @@ impl InkApp {
         // 命令行带 --demo 时直接打开（或创建）演示库，方便试用
         if std::env::args().any(|a| a == "--demo") {
             app.create_demo_library();
-            return app;
-        }
-
-        if let Some(path) = app.config.last_library.clone() {
+        } else if let Some(path) = app.config.last_library.clone() {
             if std::path::Path::new(&path).exists() {
                 app.open_library(PathBuf::from(path));
+            }
+        }
+
+        // 自动化/排错入口：设置 INKBASE_IMPORT_DOCX 环境变量后，启动即导入该 Word 文档
+        if let Ok(p) = std::env::var("INKBASE_IMPORT_DOCX") {
+            if !p.trim().is_empty() {
+                let parent = app.root_for_new();
+                app.import_docx(&PathBuf::from(p), parent);
             }
         }
         app
@@ -468,6 +473,20 @@ impl InkApp {
                                 .with_dir(home_dir()),
                         );
                         self.picker_purpose = Some(Purpose::ImportFiles);
+                        self.pending_import_parent = parent;
+                        ui.close_menu();
+                    }
+                    if ui.button("导入 Word (.docx)…").clicked() {
+                        let parent = self
+                            .selected
+                            .and_then(|id| self.lib.as_ref().and_then(|l| l.nodes.get(&id)))
+                            .map(|n| if n.is_note() { n.parent } else { Some(n.id) })
+                            .unwrap_or(None);
+                        self.picker = Some(
+                            Picker::new(PickMode::OpenFile, Purpose::ImportWord, Some("docx"))
+                                .with_dir(home_dir()),
+                        );
+                        self.picker_purpose = Some(Purpose::ImportWord);
                         self.pending_import_parent = parent;
                         ui.close_menu();
                     }
@@ -1314,6 +1333,75 @@ impl InkApp {
         }
     }
 
+    /// 导入 Word(.docx)：转成 Markdown 正文，文档里的图片存为该笔记的附件
+    fn import_docx(&mut self, path: &PathBuf, parent: Option<u64>) {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.lib_error = Some(format!("读取文件失败：{}", e));
+                return;
+            }
+        };
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "未命名".into());
+        let doc = match crate::docx::convert(&bytes, &stem) {
+            Ok(d) => d,
+            Err(e) => {
+                self.lib_error = Some(e);
+                return;
+            }
+        };
+
+        let mut note_id: u64 = 0;
+        let mut img_ok = 0usize;
+        let mut failure: Option<String> = None;
+        if let Some(lib) = self.lib.as_mut() {
+            match lib.create_node(parent, Kind::Note, &doc.title) {
+                Ok(id) => {
+                    note_id = id;
+                    if let Err(e) = lib.save_body(id, &doc.markdown) {
+                        failure = Some(e);
+                    }
+                    for (name, data) in &doc.images {
+                        if let Ok(blob) = lib.add_blob(name, data) {
+                            if let Some(n) = lib.nodes.get_mut(&id) {
+                                n.attachments.push(blob);
+                                let snap = n.clone();
+                                let _ = lib.save_node(snap);
+                            }
+                            img_ok += 1;
+                        }
+                    }
+                }
+                Err(e) => failure = Some(e),
+            }
+        }
+        if let Some(e) = failure {
+            self.lib_error = Some(e);
+            return;
+        }
+        if note_id == 0 {
+            return;
+        }
+
+        if let Some(p) = parent {
+            self.expanded.insert(p);
+        }
+        self.select(note_id);
+        let mut msg = format!(
+            "已导入 Word「{}」：{} 字，{} 张图片",
+            doc.title,
+            doc.markdown.chars().count(),
+            img_ok
+        );
+        if !doc.notes.is_empty() {
+            msg.push_str(&format!("（{} 条提示）", doc.notes.len()));
+        }
+        self.set_status(&msg);
+    }
+
     fn add_attachment(&mut self, node_id: u64, path: &PathBuf) {
         let name = path
             .file_name()
@@ -1518,6 +1606,10 @@ impl InkApp {
                     }
                 }
             }
+            Some(Purpose::ImportWord) => {
+                let parent = self.pending_import_parent;
+                self.import_docx(&path, parent);
+            }
             Some(Purpose::ExportDir) => {
                 if let Some(lib) = &self.lib {
                     match lib.export_markdown(&path) {
@@ -1552,6 +1644,18 @@ impl InkApp {
         }
         let paths: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
         for path in paths {
+            // 拖入 .docx 直接按 Word 导入，而不是当成附件
+            if path.extension().map(|e| e.eq_ignore_ascii_case("docx")).unwrap_or(false)
+                && path.is_file()
+            {
+                let parent = self
+                    .selected
+                    .and_then(|id| self.lib.as_ref().and_then(|l| l.nodes.get(&id)))
+                    .map(|n| if n.is_note() { n.parent } else { Some(n.id) })
+                    .unwrap_or(None);
+                self.import_docx(&path, parent);
+                continue;
+            }
             if path.extension().map(|e| e == "md" || e == "markdown" || e == "txt").unwrap_or(false)
                 && path.is_file()
                 && self.selected.is_none()
