@@ -6,6 +6,7 @@ mod app;
 mod crypto;
 mod docx;
 mod md;
+mod mybase;
 mod picker;
 mod store;
 
@@ -59,6 +60,30 @@ fn main() -> eframe::Result<()> {
             }
             Err(e) => {
                 eprintln!("转换失败：{}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // inkbase --mybase-test 导出文件.opml|导出目录 ：只解析不入库，打印大纲用于排查
+    if let Some(pos) = args.iter().position(|a| a == "--mybase-test") {
+        let Some(path) = args.get(pos + 1) else {
+            eprintln!("用法：inkbase --mybase-test <导出的.opml 或 目录>");
+            std::process::exit(2);
+        };
+        let p = std::path::Path::new(path);
+        match mybase::parse(p) {
+            Ok((fmt, roots, notes)) => {
+                println!("识别格式：{}", fmt.label());
+                println!("---- 大纲 ----");
+                print!("{}", mybase::outline(&roots, 0));
+                for n in notes {
+                    println!("提示：{}", n);
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("解析失败：{}", e);
                 std::process::exit(1);
             }
         }

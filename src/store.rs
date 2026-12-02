@@ -58,6 +58,8 @@ pub struct Node {
     pub deleted: bool,
     #[serde(default)]
     pub attachments: Vec<u64>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 impl Node {
@@ -302,6 +304,7 @@ impl Library {
             starred: false,
             deleted: false,
             attachments: Vec::new(),
+            tags: Vec::new(),
         };
         self.persist_node(&node)?;
         self.nodes.insert(id, node);
@@ -630,6 +633,121 @@ impl Library {
         Ok(id)
     }
 
+    /// 把 MyBase 导出解析出的节点树批量落库。
+    /// 返回 (新建文件夹数, 新建笔记数, 导入图片数)。
+    pub fn import_tree(
+        &mut self,
+        nodes: &[crate::mybase::ImportNode],
+        parent: Option<u64>,
+    ) -> Result<(usize, usize, usize)> {
+        let mut folders = 0usize;
+        let mut notes = 0usize;
+        let mut images = 0usize;
+        self.import_tree_inner(nodes, parent, &mut folders, &mut notes, &mut images)?;
+        Ok((folders, notes, images))
+    }
+
+    fn import_tree_inner(
+        &mut self,
+        nodes: &[crate::mybase::ImportNode],
+        parent: Option<u64>,
+        folders: &mut usize,
+        notes: &mut usize,
+        images: &mut usize,
+    ) -> Result<()> {
+        for src in nodes {
+            let kind = if src.is_folder { Kind::Folder } else { Kind::Note };
+            let id = self.create_node(parent, kind, &src.title)?;
+            if kind == Kind::Folder {
+                *folders += 1;
+            } else {
+                *notes += 1;
+            }
+
+            // 图片存成附件，正文里的 ![](文件名) 改成 ![](blob:id)
+            let mut body = src.body.clone();
+            let mut blob_ids = Vec::new();
+            for (name, bytes) in &src.images {
+                let bid = self.add_blob(name, bytes)?;
+                *images += 1;
+                blob_ids.push(bid);
+                body = body
+                    .replace(&format!("![]({})", name), &format!("![](blob:{})", bid))
+                    .replace(&format!("![{}]({})", name, name), &format!("![{}](blob:{})", name, bid));
+            }
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.body = body;
+                node.attachments = blob_ids;
+                node.updated = now();
+                let snap = node.clone();
+                self.persist_node(&snap)?;
+            }
+            self.import_tree_inner(&src.children, Some(id), folders, notes, images)?;
+        }
+        Ok(())
+    }
+
+    // ---------- 标签 ----------
+
+    /// 设置节点的标签（自动去空白、去重、去空串）
+    pub fn set_tags(&mut self, id: u64, tags: Vec<String>) -> Result<()> {
+        let clean: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            tags.into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .filter(|t| seen.insert(t.clone()))
+                .collect()
+        };
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.tags = clean;
+            node.updated = now();
+            let snap = node.clone();
+            self.persist_node(&snap)?;
+        }
+        Ok(())
+    }
+
+    /// 全库标签 -> 笔记数（按数量降序，再按名称）
+    pub fn all_tags(&self) -> Vec<(String, usize)> {
+        let mut map: HashMap<String, usize> = HashMap::new();
+        for n in self.nodes.values().filter(|n| !n.deleted) {
+            for t in &n.tags {
+                *map.entry(t.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut out: Vec<(String, usize)> = map.into_iter().collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// 搜索正文/标题，同时可按标签过滤（tag 为空表示不过滤）
+    pub fn search_tagged(&self, query: &str, tag: Option<&str>) -> Vec<(u64, String, String)> {
+        let mut hits = if query.trim().is_empty() {
+            Vec::new()
+        } else {
+            self.search(query)
+        };
+        if let Some(tag) = tag.filter(|t| !t.is_empty()) {
+            hits.retain(|(id, _, _)| {
+                self.nodes
+                    .get(id)
+                    .map(|n| n.tags.iter().any(|t| t == tag))
+                    .unwrap_or(false)
+            });
+        } else if query.trim().is_empty() {
+            // 只按标签筛选：列出带该标签的节点
+            hits = self
+                .nodes
+                .values()
+                .filter(|n| !n.deleted && n.is_note())
+                .filter(|n| n.tags.iter().any(|t| Some(t.as_str()) == tag))
+                .map(|n| (n.id, n.title.clone(), String::new()))
+                .collect();
+        }
+        hits
+    }
+
     // ---------- 统计与压缩整理 ----------
 
     pub fn stats(&self) -> Stats {
@@ -695,11 +813,33 @@ impl Library {
         let mut orphans_removed = 0usize;
         let mut orphans_bytes = 0u64;
         if drop_orphans {
-            let used: HashSet<u64> = self
+            let mut used: HashSet<u64> = self
                 .nodes
                 .values()
                 .flat_map(|n| n.attachments.iter().copied())
                 .collect();
+            // 正文里的 ![](blob:N) / inkbase://blob/N 也算被引用，
+            // 否则内嵌图片会在压缩整理时被误删
+            for node in self.nodes.values() {
+                for needle in ["blob:", "inkbase://blob/"] {
+                    let mut rest = node.body.as_str();
+                    while let Some(pos) = rest.find(needle) {
+                        let tail = &rest[pos + needle.len()..];
+                        let digits: String = tail
+                            .chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect();
+                        if let Ok(id) = digits.parse::<u64>() {
+                            used.insert(id);
+                        }
+                        if digits.is_empty() {
+                            rest = tail;
+                        } else {
+                            rest = &tail[digits.len()..];
+                        }
+                    }
+                }
+            }
             for id in self.blob_ids() {
                 if !used.contains(&id) {
                     orphans_bytes += self.blob_meta(id).map(|m| m.size).unwrap_or(0);
@@ -1021,6 +1161,37 @@ pub fn selftest() -> Result<String> {
         return Err(format!("搜索异常：{:?}", hits.len()));
     }
 
+    // ---- 标签 ----
+    lib.set_tags(note, vec!["重要".into(), " 项目 ".into(), "重要".into()])?;
+    if lib.nodes.get(&note).map(|n| n.tags.len()).unwrap_or(0) != 2 {
+        return Err("标签去重/去空白异常".into());
+    }
+    let all_tags = lib.all_tags();
+    if !all_tags.iter().any(|(t, c)| t == "重要" && *c == 1) {
+        return Err("全库标签统计异常".into());
+    }
+    if lib.search_tagged("麒麟", Some("重要")).len() != 1 {
+        return Err("按标签过滤搜索异常".into());
+    }
+    if lib.search_tagged("麒麟", Some("无关")).len() != 0 {
+        return Err("按标签过滤没排除不匹配的".into());
+    }
+
+    // ---- 内嵌图片链接 ----
+    let img_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let img_id = lib.add_blob("pic.png", &img_bytes)?;
+    lib.save_body(
+        note,
+        &format!("正文开头（含关键词 麒麟）\n\n![](blob:{})\n\n正文结尾", img_id),
+    )?;
+    let body = lib.nodes.get(&note).map(|n| n.body.clone()).unwrap_or_default();
+    if !body.contains(&format!("![](blob:{})", img_id)) {
+        return Err("图片链接没写进正文".into());
+    }
+    if lib.blob_bytes(img_id).as_deref() != Some(&img_bytes[..]) {
+        return Err("图片字节读取异常".into());
+    }
+
     let blob = lib.add_blob("readme.txt", b"hello attachment")?;
     let back = lib.blob_bytes(blob).ok_or("附件读取失败")?;
     if back != b"hello attachment" {
@@ -1141,9 +1312,30 @@ pub fn selftest() -> Result<String> {
     }
     drop(lib5);
 
+    // ---- MyBase 导出数据导入（OPML）----
+    let mb_path = dir.join("mybase.opml");
+    std::fs::write(
+        &mb_path,
+        "<?xml version=\"1.0\"?><opml><head><title>test</title></head><body>\
+         <outline text=\"分类\" _note=\"说明\"><outline text=\"子笔记\" \
+         _note=\"来自 MyBase 的正文\"/></outline></body></opml>",
+    )
+    .map_err(err)?;
+    let (_, roots, _) = crate::mybase::parse(&mb_path)?;
+    let mb_lib_path = dir.join("mybase.inkbase");
+    let mut mb_lib = Library::open(&mb_lib_path)?;
+    let counts = mb_lib.import_tree(&roots, None)?;
+    if counts.0 != 0 || counts.1 != 2 {
+        return Err(format!("MyBase 导入节点数异常：{:?}", counts));
+    }
+    if mb_lib.search("来自 MyBase").len() != 1 {
+        return Err("MyBase 导入后正文搜索异常".into());
+    }
+    drop(mb_lib);
+
     let _ = std::fs::remove_dir_all(&dir);
     Ok(format!(
-        "自检通过：节点树 / 正文 / 搜索 / 附件 / 导出 / 回收站 / 持久化 / 压缩整理 / 加密·改密·解密 均正常（库文件 {} 字节）",
+        "自检通过：节点树 / 正文 / 搜索 / 标签 / 附件 / 导出 / 回收站 / 持久化 / 压缩整理 / 加密·改密·解密 / MyBase导入 均正常（库文件 {} 字节）",
         size
     ))
 }

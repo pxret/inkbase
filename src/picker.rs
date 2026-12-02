@@ -9,6 +9,7 @@ use eframe::egui;
 pub enum PickMode {
     OpenFile,
     OpenFolder,
+    OpenAny, // 文件或文件夹都可选（用于 MyBase 导入）
     SaveFile,
 }
 
@@ -18,6 +19,7 @@ pub enum Purpose {
     NewLibrary,
     ImportFiles,
     ImportWord,
+    ImportMyBase,
     ExportDir,
     AttachFiles,
     SaveAttachment,
@@ -30,6 +32,7 @@ impl Purpose {
             Purpose::NewLibrary => "新建知识库（输入文件名）",
             Purpose::ImportFiles => "导入 Markdown 文件",
             Purpose::ImportWord => "导入 Word 文档（.docx）",
+            Purpose::ImportMyBase => "导入 MyBase 导出数据（OPML / HTML / HTML 目录树）",
             Purpose::ExportDir => "选择导出目录",
             Purpose::AttachFiles => "添加附件",
             Purpose::SaveAttachment => "附件另存为",
@@ -232,12 +235,20 @@ impl Picker {
                     let confirm_text = match self.mode {
                         PickMode::OpenFile => "打开",
                         PickMode::OpenFolder => "选择此目录",
+                        PickMode::OpenAny => "导入此项",
                         PickMode::SaveFile => "保存",
                     };
                     if ui.button(confirm_text).clicked() {
                         match self.mode {
                             PickMode::OpenFolder => {
                                 result = Some(PickerEvent::Chosen(vec![self.cwd.clone()]));
+                            }
+                            PickMode::OpenAny => {
+                                if let Some(sel) = self.selected.clone() {
+                                    result = Some(PickerEvent::Chosen(vec![sel]));
+                                } else {
+                                    self.error = "请先选中一个文件或文件夹".into();
+                                }
                             }
                             PickMode::SaveFile => {
                                 let name = self.filename.trim();

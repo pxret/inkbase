@@ -240,8 +240,81 @@ fn render_inline(ui: &mut Ui, text: &str, size: f32, strong: &FontFamily, color:
     ui.add(egui::Label::new(job).wrap());
 }
 
-/// 主入口
+/// 图片加载回调：传入 `![](...)` 里的 src，返回图片字节。
+/// 返回 None 时回退成普通文本显示。
+pub type ImageLoader<'a> = dyn Fn(&str) -> Option<std::sync::Arc<[u8]>> + 'a;
+
+/// 主入口（无图片，保留给不需要附件的调用方）
+#[allow(dead_code)]
 pub fn render(ui: &mut Ui, md: &str, strong: &FontFamily, base_size: f32) {
+    render_with_images(ui, md, strong, base_size, &|_| None);
+}
+
+/// 从 `![](src)` 里取出 src
+fn image_src(line: &str) -> Option<&str> {
+    let t = line.trim();
+    if !t.starts_with("![") {
+        return None;
+    }
+    let rest = t.strip_prefix("![")?;
+    let close = rest.find(']')?;
+    let rest = &rest[close + 1..];
+    let rest = rest.strip_prefix('(')?;
+    let end = rest.find(')')?;
+    Some(rest[..end].trim())
+}
+
+/// 渲染一段行内内容，其中的 `![](src)` 替换成真实图片
+fn render_inline_with_images(
+    ui: &mut Ui,
+    text: &str,
+    size: f32,
+    strong: &FontFamily,
+    color: Color32,
+    loader: &ImageLoader<'_>,
+) {
+    let mut rest = text;
+    loop {
+        let Some(pos) = rest.find("![") else {
+            if !rest.is_empty() {
+                render_inline(ui, rest, size, strong, color);
+            }
+            break;
+        };
+        if pos > 0 {
+            render_inline(ui, &rest[..pos], size, strong, color);
+        }
+        let tail = &rest[pos..];
+        let Some(src) = image_src(tail) else {
+            render_inline(ui, tail, size, strong, color);
+            break;
+        };
+        if let Some(bytes) = loader(src) {
+            let uri = format!("bytes://inkbase/{}", src);
+            ui.add(
+                egui::Image::from_bytes(uri, bytes)
+                    .max_width(ui.available_width().max(80.0).min(720.0))
+                    .fit_to_original_size(1.0),
+            );
+            ui.add_space(3.0);
+        } else {
+            // 找不到图片字节时按原样显示这段图片链接
+            let end = tail.find(')').map(|p| p + 1).unwrap_or(tail.len());
+            render_inline(ui, &tail[..end], size, strong, color);
+        }
+        let after = tail.find(')').map(|p| p + 1).unwrap_or(tail.len());
+        rest = &tail[after..];
+    }
+}
+
+/// 主入口（带图片）
+pub fn render_with_images(
+    ui: &mut Ui,
+    md: &str,
+    strong: &FontFamily,
+    base_size: f32,
+    loader: &ImageLoader<'_>,
+) {
     let p = palette(ui);
     let lines: Vec<&str> = md.split('\n').collect();
     let mut i = 0usize;
@@ -357,7 +430,7 @@ pub fn render(ui: &mut Ui, md: &str, strong: &FontFamily, base_size: f32) {
                 .show(ui, |ui| {
                     let top = ui.cursor().top();
                     ui.add_space(1.0);
-                    render_inline(ui, text.trim_end(), base_size, strong, p.quote);
+                    render_inline_with_images(ui, text.trim_end(), base_size, strong, p.quote, loader);
                     let bottom = ui.cursor().top();
                     // 左侧竖线只覆盖引用块自身高度
                     let x = ui.max_rect().left() - 8.0;
@@ -381,7 +454,9 @@ pub fn render(ui: &mut Ui, md: &str, strong: &FontFamily, base_size: f32) {
                         .font(FontId::new(base_size, FontFamily::Proportional)),
                 );
                 ui.add_space(4.0);
-                ui.vertical(|ui| render_inline(ui, text, base_size, strong, p.text));
+                ui.vertical(|ui| {
+                    render_inline_with_images(ui, text, base_size, strong, p.text, loader)
+                });
             });
             i += 1;
             first_block = false;
@@ -398,7 +473,9 @@ pub fn render(ui: &mut Ui, md: &str, strong: &FontFamily, base_size: f32) {
                         .font(FontId::new(base_size, FontFamily::Proportional)),
                 );
                 ui.add_space(4.0);
-                ui.vertical(|ui| render_inline(ui, text, base_size, strong, p.text));
+                ui.vertical(|ui| {
+                    render_inline_with_images(ui, text, base_size, strong, p.text, loader)
+                });
             });
             i += 1;
             first_block = false;
@@ -415,7 +492,7 @@ pub fn render(ui: &mut Ui, md: &str, strong: &FontFamily, base_size: f32) {
         }
 
         // 普通段落
-        render_inline(ui, trimmed, base_size, strong, p.text);
+        render_inline_with_images(ui, trimmed, base_size, strong, p.text, loader);
         ui.add_space(base_size * 0.28);
         i += 1;
         first_block = false;

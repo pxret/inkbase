@@ -18,6 +18,12 @@ enum ViewMode {
     Preview,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeMode {
+    Outline,
+    Timeline,
+}
+
 enum Dialog {
     About,
     Shortcuts,
@@ -140,10 +146,15 @@ pub struct InkApp {
     dirty: bool,
     last_change: f64,
     view: ViewMode,
+    tree_mode: TreeMode,
     expanded: HashSet<u64>,
     query: String,
     hits: Vec<(u64, String, String)>,
     last_query: String,
+    /// 当前标签筛选（None 表示不过滤，Some("") 表示只看有标签的）
+    tag_filter: Option<String>,
+    /// 编辑器里正在输入的待添加标签
+    tag_input: String,
     renaming: Option<(u64, String)>,
     /// 只在进入重命名的第一帧把焦点交给输入框，之后不能再每帧抢焦点，
     /// 否则 egui 的 lost_focus() 永远不会触发，按 Enter 也提交不了。
@@ -179,10 +190,13 @@ impl InkApp {
             dirty: false,
             last_change: 0.0,
             view: ViewMode::Split,
+            tree_mode: TreeMode::Outline,
             expanded: HashSet::new(),
             query: String::new(),
             hits: Vec::new(),
             last_query: String::new(),
+            tag_filter: None,
+            tag_input: String::new(),
             renaming: None,
             rename_focus_pending: false,
             title_buf: String::new(),
@@ -557,6 +571,20 @@ impl InkApp {
                         self.pending_import_parent = parent;
                         ui.close_menu();
                     }
+                    if ui.button("导入 MyBase 导出数据…").clicked() {
+                        let parent = self
+                            .selected
+                            .and_then(|id| self.lib.as_ref().and_then(|l| l.nodes.get(&id)))
+                            .map(|n| if n.is_note() { n.parent } else { Some(n.id) })
+                            .unwrap_or(None);
+                        self.picker = Some(
+                            Picker::new(PickMode::OpenAny, Purpose::ImportMyBase, None)
+                                .with_dir(home_dir()),
+                        );
+                        self.picker_purpose = Some(Purpose::ImportMyBase);
+                        self.pending_import_parent = parent;
+                        ui.close_menu();
+                    }
                     if ui.button("整库导出为 Markdown…").clicked() {
                         self.picker = Some(Picker::new(
                             PickMode::OpenFolder,
@@ -783,7 +811,7 @@ impl InkApp {
     fn refresh_search(&mut self) {
         self.last_query = self.query.clone();
         self.hits = match &self.lib {
-            Some(lib) => lib.search(&self.query),
+            Some(lib) => lib.search_tagged(&self.query, self.tag_filter.as_deref()),
             None => Vec::new(),
         };
     }
@@ -808,8 +836,52 @@ impl InkApp {
                         .map(|l| l.title.clone())
                         .unwrap_or_else(|| "未打开知识库".into());
                     ui.label(RichText::new(title).strong().size(15.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.selectable_value(&mut self.tree_mode, TreeMode::Timeline, "时间线");
+                        ui.selectable_value(&mut self.tree_mode, TreeMode::Outline, "大纲");
+                    });
                 });
                 ui.add_space(4.0);
+
+                // 标签筛选条
+                if self.lib.is_some() {
+                    let tags: Vec<(String, usize)> = self
+                        .lib
+                        .as_ref()
+                        .map(|l| l.all_tags())
+                        .unwrap_or_default();
+                    if !tags.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("🏷").small());
+                            let all = if self.tag_filter.is_none() {
+                                RichText::new("全部").small().strong()
+                            } else {
+                                RichText::new("全部").small().weak()
+                            };
+                            if ui.button(all).clicked() {
+                                self.tag_filter = None;
+                                self.refresh_search();
+                            }
+                            for (name, count) in tags.iter().take(24) {
+                                let active = self.tag_filter.as_deref() == Some(name.as_str());
+                                let text = if active {
+                                    RichText::new(format!("{} {}", name, count)).small().strong()
+                                } else {
+                                    RichText::new(format!("{} {}", name, count)).small().weak()
+                                };
+                                if ui.button(text).clicked() {
+                                    self.tag_filter = if active {
+                                        None
+                                    } else {
+                                        Some(name.clone())
+                                    };
+                                    self.refresh_search();
+                                }
+                            }
+                        });
+                        ui.add_space(2.0);
+                    }
+                }
 
                 if self.lib.is_none() {
                     ui.add_space(20.0);
@@ -836,13 +908,18 @@ impl InkApp {
                     return;
                 }
 
-                // 搜索结果优先显示
-                if !self.query.trim().is_empty() {
-                    ui.label(
-                        RichText::new(format!("搜索「{}」· {} 条结果", self.query, self.hits.len()))
-                            .small()
-                            .weak(),
-                    );
+                // 搜索结果优先显示（有关键词或按标签筛选时）
+                let showing_filter = !self.query.trim().is_empty() || self.tag_filter.is_some();
+                if showing_filter {
+                    let label = match (&self.tag_filter, self.query.trim().is_empty()) {
+                        (Some(t), true) => format!("标签「{}」· {} 条结果", t, self.hits.len()),
+                        (Some(t), false) => format!(
+                            "搜索「{}」+ 标签「{}」· {} 条结果",
+                            self.query, t, self.hits.len()
+                        ),
+                        _ => format!("搜索「{}」· {} 条结果", self.query, self.hits.len()),
+                    };
+                    ui.label(RichText::new(label).small().weak());
                     ui.separator();
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         let hits = self.hits.clone();
@@ -876,7 +953,15 @@ impl InkApp {
                     return;
                 }
 
-                let rows = self.build_rows();
+                if self.tree_mode == TreeMode::Timeline {
+                    self.timeline_view(ui, &mut acts);
+                }
+
+                let rows = if self.tree_mode == TreeMode::Outline {
+                    self.build_rows()
+                } else {
+                    Vec::new()
+                };
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1243,6 +1328,43 @@ impl InkApp {
             });
             ui.add_space(4.0);
 
+            // 标签编辑
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("🏷").small().weak());
+                let mut removed: Option<String> = None;
+                for tag in &node.tags {
+                    let text = format!("{} ✕", tag);
+                    if ui.small_button(&text).clicked() {
+                        removed = Some(tag.clone());
+                    }
+                }
+                if let Some(tag) = removed {
+                    let mut tags = node.tags.clone();
+                    tags.retain(|t| t != &tag);
+                    if let Some(lib) = self.lib.as_mut() {
+                        let _ = lib.set_tags(node.id, tags);
+                    }
+                }
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.tag_input)
+                        .desired_width(120.0)
+                        .hint_text("加标签")
+                        .font(egui::TextStyle::Small),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let tag = self.tag_input.trim().to_string();
+                    if !tag.is_empty() {
+                        let mut tags = node.tags.clone();
+                        tags.push(tag);
+                        if let Some(lib) = self.lib.as_mut() {
+                            let _ = lib.set_tags(node.id, tags);
+                        }
+                        self.tag_input.clear();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+
             self.attachments_ui(ui, &node);
             ui.separator();
 
@@ -1260,7 +1382,7 @@ impl InkApp {
                                 ui.add_space(20.0);
                                 ui.label(RichText::new("（这条笔记还是空的）").weak());
                             } else {
-                                md::render(ui, &self.draft, &self.strong, 15.0);
+                                self.render_preview(ui);
                             }
                         });
                 }
@@ -1284,13 +1406,86 @@ impl InkApp {
                                 egui::ScrollArea::vertical()
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
-                                        md::render(ui, &self.draft, &self.strong, 15.0);
+                                        self.render_preview(ui);
                                     });
                             },
                         );
                     });
                 }
             }
+        });
+    }
+
+    /// 时间线：按更新时间倒序列出所有笔记，点击直达
+    fn timeline_view(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+        let mut notes: Vec<(u64, String, i64, Vec<String>)> = self
+            .lib
+            .as_ref()
+            .map(|l| {
+                l.nodes
+                    .values()
+                    .filter(|n| n.is_note() && !n.deleted)
+                    .map(|n| (n.id, n.title.clone(), n.updated, n.tags.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        notes.sort_by(|a, b| b.2.cmp(&a.2));
+
+        if notes.is_empty() {
+            ui.label(RichText::new("（还没有笔记）").weak().small());
+            return;
+        }
+        ui.label(RichText::new(format!("共 {} 条笔记", notes.len())).small().weak());
+        ui.add_space(4.0);
+        for (id, title, updated, tags) in notes.into_iter().take(300) {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Label::new(RichText::new(title).size(13.0))
+                            .sense(egui::Sense::click()),
+                    )
+                    .clicked()
+                {
+                    acts.push(Act::Select(id));
+                }
+                ui.label(RichText::new(fmt_time(updated)).small().weak());
+                for tag in tags.iter().take(3) {
+                    ui.label(RichText::new(format!("#{}", tag)).small().weak());
+                }
+            });
+            ui.separator();
+        }
+    }
+
+    /// 渲染 Markdown 预览，`![](blob:N)` 显示成真实图片
+    fn render_preview(&self, ui: &mut egui::Ui) {
+        let strong = self.strong.clone();
+        // 先把要用到的图片取出来，避免闭包里再借用 self
+        let blobs: std::collections::HashMap<String, std::sync::Arc<[u8]>> = {
+            let mut map = std::collections::HashMap::new();
+            if let Some(lib) = &self.lib {
+                // 扫正文里所有 ![](blob:N)
+                let mut rest = self.draft.as_str();
+                while let Some(pos) = rest.find("blob:") {
+                    let tail = &rest[pos..];
+                    let digits: String = tail[5..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if !digits.is_empty() {
+                        if let Ok(id) = digits.parse::<u64>() {
+                            if let Some(bytes) = lib.blob_bytes(id) {
+                                map.insert(format!("blob:{}", id), bytes.into());
+                            }
+                        }
+                    }
+                    rest = &tail[5..];
+                }
+            }
+            map
+        };
+        md::render_with_images(ui, &self.draft, &strong, 15.0, &|src| {
+            blobs.get(src).cloned()
         });
     }
 
@@ -1342,6 +1537,34 @@ impl InkApp {
     }
 
     fn editor_ui(&mut self, ui: &mut egui::Ui, height: f32) {
+        // 格式工具栏
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("格式").small().weak());
+            if ui.small_button("B").on_hover_text("粗体 Ctrl+B").clicked() {
+                self.wrap_selection("**", "**", "粗体文字");
+            }
+            if ui.small_button("I").on_hover_text("斜体 Ctrl+I").clicked() {
+                self.wrap_selection("*", "*", "斜体文字");
+            }
+            if ui.small_button("H").on_hover_text("标题").clicked() {
+                self.insert_at_cursor("\n## 标题\n");
+            }
+            if ui.small_button("列表").clicked() {
+                self.insert_at_cursor("\n- 项目一\n- 项目二\n");
+            }
+            if ui.small_button("表格").on_hover_text("插入 3×3 表格骨架").clicked() {
+                self.insert_at_cursor(
+                    "\n| 列1 | 列2 | 列3 |\n| --- | --- | --- |\n| 内容 | 内容 | 内容 |\n| 内容 | 内容 | 内容 |\n",
+                );
+            }
+            if ui.small_button("引用").clicked() {
+                self.insert_at_cursor("\n> 引用内容\n");
+            }
+            if ui.small_button("代码").clicked() {
+                self.insert_at_cursor("\n```\n代码\n```\n");
+            }
+        });
+
         let mut text = self.draft.clone();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1494,9 +1717,7 @@ impl InkApp {
             match lib.create_node(parent, Kind::Note, &doc.title) {
                 Ok(id) => {
                     note_id = id;
-                    if let Err(e) = lib.save_body(id, &doc.markdown) {
-                        failure = Some(e);
-                    }
+                    let mut body = doc.markdown.clone();
                     for (name, data) in &doc.images {
                         if let Ok(blob) = lib.add_blob(name, data) {
                             if let Some(n) = lib.nodes.get_mut(&id) {
@@ -1504,8 +1725,14 @@ impl InkApp {
                                 let snap = n.clone();
                                 let _ = lib.save_node(snap);
                             }
+                            // 把占位符换成可直接显示的图片链接
+                            let placeholder = format!("〔图片 {} 已存为附件〕", name);
+                            body = body.replace(&placeholder, &format!("![](blob:{})", blob));
                             img_ok += 1;
                         }
+                    }
+                    if let Err(e) = lib.save_body(id, &body) {
+                        failure = Some(e);
                     }
                 }
                 Err(e) => failure = Some(e),
@@ -1531,6 +1758,40 @@ impl InkApp {
         );
         if !doc.notes.is_empty() {
             msg.push_str(&format!("（{} 条提示）", doc.notes.len()));
+        }
+        self.set_status(&msg);
+    }
+
+    /// 导入 MyBase 导出数据（OPML / HTML / HTML 目录树）
+    fn import_mybase(&mut self, path: &PathBuf, parent: Option<u64>) {
+        let (fmt, roots, notes) = match crate::mybase::parse(path.as_path()) {
+            Ok(v) => v,
+            Err(e) => {
+                self.lib_error = Some(e);
+                return;
+            }
+        };
+        let mut failure: Option<String> = None;
+        let mut counts = (0usize, 0usize, 0usize); // 文件夹, 笔记, 图片
+        if let Some(lib) = self.lib.as_mut() {
+            match lib.import_tree(&roots, parent) {
+                Ok(c) => counts = c,
+                Err(e) => failure = Some(e),
+            }
+        }
+        if let Some(e) = failure {
+            self.lib_error = Some(format!("导入失败：{}", e));
+            return;
+        }
+        if let Some(p) = parent {
+            self.expanded.insert(p);
+        }
+        let mut msg = format!(
+            "已导入 {}：{} 个文件夹、{} 条笔记、{} 张图片",
+            fmt.label(), counts.0, counts.1, counts.2
+        );
+        if !notes.is_empty() {
+            msg.push_str(&format!("（{} 条提示）", notes.len()));
         }
         self.set_status(&msg);
     }
@@ -2068,6 +2329,10 @@ impl InkApp {
                 let parent = self.pending_import_parent;
                 self.import_docx(&path, parent);
             }
+            Some(Purpose::ImportMyBase) => {
+                let parent = self.pending_import_parent;
+                self.import_mybase(&path, parent);
+            }
             Some(Purpose::ExportDir) => {
                 if let Some(lib) = &self.lib {
                     match lib.export_markdown(&path) {
@@ -2221,6 +2486,23 @@ impl InkApp {
         self.draft = new_text;
         self.dirty = true;
         self.sel_range = Some((a + prefix.chars().count(), a + prefix.chars().count() + inner.chars().count()));
+    }
+
+    /// 在光标位置插入一段文本（表格/列表骨架）
+    fn insert_at_cursor(&mut self, text: &str) {
+        let chars: Vec<char> = self.draft.chars().collect();
+        let at = self
+            .sel_range
+            .map(|(a, _)| a.min(chars.len()))
+            .unwrap_or(chars.len());
+        let mut new_text: Vec<char> = Vec::with_capacity(chars.len() + text.chars().count());
+        new_text.extend(&chars[..at]);
+        new_text.extend(text.chars());
+        new_text.extend(&chars[at..]);
+        self.draft = new_text.into_iter().collect();
+        self.dirty = true;
+        let end = at + text.chars().count();
+        self.sel_range = Some((end, end));
     }
 }
 
